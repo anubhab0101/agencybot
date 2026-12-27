@@ -637,6 +637,30 @@ function BusinessDetailContent() {
                       onChange={(e) => setDefaultLanguage(e.target.value)}
                     >
                       <option value="English">English</option>
+                      <option value="Hindi">Hindi (हिन्दी)</option>
+                      <option value="Hinglish">Hinglish</option>
+                      <option value="Odia">Odia (ଓଡ଼ିଆ)</option>
+                      <option value="Odlish">Odlish (Odia in English letters)</option>
+                      <option value="Bengali">Bengali (বাংলা)</option>
+                      <option value="Telugu">Telugu (తెలుగు)</option>
+                      <option value="Marathi">Marathi (मराठी)</option>
+                      <option value="Tamil">Tamil (தமிழ்)</option>
+                      <option value="Gujarati">Gujarati (ગુજરાતી)</option>
+                      <option value="Kannada">Kannada (ಕನ್ನಡ)</option>
+                      <option value="Malayalam">Malayalam (മലയാളം)</option>
+                      <option value="Punjabi">Punjabi (ਪੰਜਾਬੀ)</option>
+                      <option value="Assamese">Assamese (অসমীয়া)</option>
+                      <option value="Urdu">Urdu (اردو)</option>
+                      <option value="Maithili">Maithili (मैथिली)</option>
+                      <option value="Santali">Santali (ᱥᱟᱱᱛᱟᱲᱤ)</option>
+                      <option value="Kashmiri">Kashmiri (कॉशुर)</option>
+                      <option value="Nepali">Nepali (नेपाली)</option>
+                      <option value="Konkani">Konkani (कोंकणी)</option>
+                      <option value="Sindhi">Sindhi (سنڌي)</option>
+                      <option value="Dogri">Dogri (डोगरी)</option>
+                      <option value="Manipuri">Manipuri / Meitei (মৈতৈলোন্)</option>
+                      <option value="Bodo">Bodo (बड़ो)</option>
+                      <option value="Sanskrit">Sanskrit (संस्कृतम्)</option>
                       <option value="Spanish">Spanish</option>
                       <option value="French">French</option>
                       <option value="German">German</option>
@@ -650,7 +674,38 @@ function BusinessDetailContent() {
                       Active Languages
                     </label>
                     <div className="flex flex-wrap gap-1.5 pt-1">
-                      {['English', 'Spanish', 'French', 'Portuguese', 'German'].map((lang) => {
+                      {[
+                        'English',
+                        'Hindi',
+                        'Hinglish',
+                        'Odia',
+                        'Odlish',
+                        'Bengali',
+                        'Telugu',
+                        'Marathi',
+                        'Tamil',
+                        'Gujarati',
+                        'Kannada',
+                        'Malayalam',
+                        'Punjabi',
+                        'Assamese',
+                        'Urdu',
+                        'Maithili',
+                        'Santali',
+                        'Kashmiri',
+                        'Nepali',
+                        'Konkani',
+                        'Sindhi',
+                        'Dogri',
+                        'Manipuri',
+                        'Bodo',
+                        'Sanskrit',
+                        'Spanish',
+                        'French',
+                        'Portuguese',
+                        'German',
+                        'Arabic',
+                      ].map((lang) => {
                         const isSelected = supportedLanguages.includes(lang);
                         return (
                           <button
