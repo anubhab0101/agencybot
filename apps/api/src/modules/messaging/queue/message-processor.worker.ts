@@ -139,10 +139,36 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
     }
 
     if (conversation.humanTakeover || conversation.status === 'TAKEN_OVER') {
-      this.logger.log(
-        `[Worker] Conversation ${conversationId} is currently under HUMAN_TAKEOVER. Automated AI reply paused.`
-      );
-      return { skipped: true, reason: 'Human takeover active' };
+      const convMeta = (conversation.metadata as Record<string, unknown>) || {};
+      const takeoverUntilRaw = convMeta.ownerTakeoverUntil;
+      const takeoverUntilMs =
+        typeof takeoverUntilRaw === 'string' ? Date.parse(takeoverUntilRaw) : NaN;
+      const isExpired24h =
+        Number.isFinite(takeoverUntilMs) && Date.now() >= takeoverUntilMs;
+
+      if (isExpired24h) {
+        this.logger.log(
+          `[Worker] 24h owner takeover expired for conversation ${conversationId}; auto-resuming AI replies.`,
+        );
+        await this.prisma.conversation.update({
+          where: { id: conversationId },
+          data: {
+            humanTakeover: false,
+            status: 'OPEN',
+            metadata: {
+              ...convMeta,
+              ownerTakeoverUntil: null,
+              handoffReason: null,
+              autoResumedAt: new Date().toISOString(),
+            } as any,
+          },
+        });
+      } else {
+        this.logger.log(
+          `[Worker] Conversation ${conversationId} is currently under HUMAN_TAKEOVER. Automated AI reply paused.`,
+        );
+        return { skipped: true, reason: 'Human takeover active' };
+      }
     }
 
     // Process media and check if deferral message is required (for voice/video/doc)

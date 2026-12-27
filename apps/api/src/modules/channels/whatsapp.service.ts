@@ -69,6 +69,8 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
   private readonly sessions = new Map<string, WhatsAppSession>();
   private readonly reconnectTimers = new Map<string, NodeJS.Timeout>();
   private readonly typingByJid = new Map<string, number>(); // key: `${businessId}:${jid}` -> last composing timestamp
+  private readonly botSentMessageIds = new Set<string>(); // track bot-sent IDs so owner manual replies trigger 24h takeover
+  private static readonly OWNER_TAKEOVER_DURATION_MS = 24 * 60 * 60 * 1000;
   private readonly pendingBatches = new Map<
     string,
     {
@@ -670,13 +672,8 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     if (!Array.isArray(event?.messages)) return;
 
     for (const msg of event.messages) {
-      if (msg.key?.fromMe) continue; // skip our own messages
-
-      const message = this.unwrapMessageContent(msg.message);
-      if (!message) continue;
-
-      const rawRemoteJid = String(msg.key.remoteJid || '');
-      const remoteJidAlt = String(msg.key.remoteJidAlt || '');
+      const rawRemoteJid = String(msg.key?.remoteJid || '');
+      const remoteJidAlt = String(msg.key?.remoteJidAlt || '');
       const sender =
         rawRemoteJid.endsWith('@lid') && remoteJidAlt.endsWith('@s.whatsapp.net')
           ? remoteJidAlt
@@ -688,6 +685,21 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
 
       // Ignore groups and broadcast/status updates (1:1 chats only).
       if (isGroup || rawRemoteJid === 'status@broadcast' || rawRemoteJid.endsWith('@newsletter')) continue;
+
+      // If `fromMe` is true and this ID was NOT sent by our bot, the business owner
+      // personally replied from their phone -> auto-pause AI for 24 hours on this chat.
+      if (msg.key?.fromMe) {
+        const externalId = msg.key.id;
+        if (externalId && this.botSentMessageIds.has(externalId)) {
+          this.botSentMessageIds.delete(externalId);
+          continue;
+        }
+        await this.handleOwnerManualReply(businessId, phoneNumber, rawRemoteJid, msg);
+        continue;
+      }
+
+      const message = this.unwrapMessageContent(msg.message);
+      if (!message) continue;
 
       if (msg.key.id) {
         const duplicate = await this.prisma.message.findFirst({
@@ -906,6 +918,114 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private trackBotSentMessageId(messageId?: string | null) {
+    if (!messageId) return;
+    if (this.botSentMessageIds.size > 2000) {
+      this.botSentMessageIds.clear();
+    }
+    this.botSentMessageIds.add(messageId);
+  }
+
+  private async handleOwnerManualReply(
+    businessId: string,
+    phoneNumber: string,
+    rawRemoteJid: string,
+    msg: any,
+  ) {
+    try {
+      const candidates = Array.from(new Set([phoneNumber, rawRemoteJid].filter(Boolean)));
+      const contact = await this.prisma.contact.findFirst({
+        where: { businessId, externalId: { in: candidates } },
+      });
+      if (!contact) return;
+
+      const conversation = await this.prisma.conversation.findFirst({
+        where: { businessId, contactId: contact.id },
+        include: { contact: true, channel: true },
+      });
+      if (!conversation) return;
+
+      // Cancel any queued/debounced AI reply for this conversation immediately.
+      const batchKey = `${businessId}:${conversation.id}`;
+      const pendingBatch = this.pendingBatches.get(batchKey);
+      if (pendingBatch) {
+        clearTimeout(pendingBatch.timer);
+        this.pendingBatches.delete(batchKey);
+      }
+
+      const now = new Date();
+      const takeoverUntil = new Date(
+        now.getTime() + WhatsAppService.OWNER_TAKEOVER_DURATION_MS,
+      );
+      const existingMeta = (conversation.metadata as Record<string, unknown>) || {};
+
+      const updated = await this.prisma.conversation.update({
+        where: { id: conversation.id },
+        data: {
+          humanTakeover: true,
+          status: 'TAKEN_OVER',
+          humanTakeoverAt: now,
+          lastMessageAt: now,
+          metadata: {
+            ...existingMeta,
+            handoffReason: 'Owner replied directly on WhatsApp (auto-paused 24h)',
+            ownerTakeoverUntil: takeoverUntil.toISOString(),
+          } as any,
+        },
+        include: {
+          contact: true,
+          channel: {
+            select: { id: true, name: true, type: true, status: true },
+          },
+        },
+      });
+
+      this.logger.log(
+        `Owner replied manually on WhatsApp for conversation ${conversation.id}; AI paused until ${takeoverUntil.toISOString()}`,
+      );
+
+      this.realtimeGateway.emitConversationUpdated(businessId, updated);
+      this.realtimeGateway.emitHumanTakeoverAlert(businessId, {
+        conversationId: conversation.id,
+        action: 'takeover',
+        reason: 'Owner replied directly on WhatsApp (auto-paused for 24h)',
+        ownerTakeoverUntil: takeoverUntil.toISOString(),
+        customerName: contact.name,
+      });
+
+      // Optionally record the owner's text in the chat transcript if not already stored.
+      const unwrapped = this.unwrapMessageContent(msg.message);
+      const ownerText =
+        unwrapped?.conversation || unwrapped?.extendedTextMessage?.text || '';
+      if (ownerText && msg.key?.id) {
+        const exists = await this.prisma.message.findFirst({
+          where: { businessId, externalMessageId: msg.key.id },
+          select: { id: true },
+        });
+        if (!exists) {
+          const saved = await this.prisma.message.create({
+            data: {
+              conversationId: conversation.id,
+              businessId,
+              externalMessageId: msg.key.id,
+              senderType: 'USER',
+              direction: 'OUTBOUND',
+              status: 'SENT',
+              content: ownerText,
+              createdAt: this.parseMessageTimestamp(msg.messageTimestamp),
+              metadata: { source: 'owner_whatsapp' } as any,
+            },
+          });
+          this.realtimeGateway.emitNewMessage(businessId, conversation.id, saved);
+        }
+      }
+    } catch (err: any) {
+      this.logger.warn(
+        `Failed to auto-switch conversation to 24h human takeover after owner reply: ${err?.message}`,
+      );
+    }
+  }
+
   private async enqueueWithTimeout(
     jobData: {
       message: NormalizedMessage;
@@ -1035,6 +1155,7 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
 
     const cleanNumber = number.includes('@') ? number : `${number}@s.whatsapp.net`;
     const result = await session.socket.sendMessage(cleanNumber, { text });
+    this.trackBotSentMessageId(result?.key?.id);
     this.logger.log(
       `Sent WhatsApp text to ${cleanNumber} (business=${businessId}, messageId=${result?.key?.id || 'n/a'}, length=${text.length})`,
     );
@@ -1059,6 +1180,7 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       image: { url: mediaUrl },
       caption,
     });
+    this.trackBotSentMessageId(result?.key?.id);
     return { success: true, messageId: result?.key?.id, timestamp: new Date() };
   }
 
