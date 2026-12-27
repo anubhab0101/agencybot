@@ -1,0 +1,1182 @@
+import {
+  Injectable,
+  Logger,
+  OnModuleInit,
+  OnModuleDestroy,
+  NotFoundException,
+  BadRequestException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
+import {
+  makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  type WASocket,
+} from '@whiskeysockets/baileys';
+import * as qrcode from 'qrcode';
+import * as fs from 'fs';
+import * as path from 'path';
+import { createHash } from 'crypto';
+import { PrismaService } from '../prisma/prisma.service';
+import { RealtimeGateway } from '../realtime/realtime.gateway';
+import { ChannelType, ChannelStatus } from '../../common/types';
+import { ChannelAuthMode } from '@prisma/client';
+import type { NormalizedMessage } from '../messaging/message-normalizer.js';
+
+export interface WhatsAppSession {
+  id: string;
+  businessId: string;
+  socket: WASocket | null;
+  isConnecting: boolean;
+  qrCode: string | null;
+  pairedNumber: string | null;
+}
+
+// Simple logger adapter to satisfy baileys ILogger interface
+class BaileysLoggerAdapter {
+  constructor(private readonly nestLogger: Logger) {}
+
+  level = 'debug';
+  child(obj: Record<string, unknown>) {
+    return this;
+  }
+  trace(obj: unknown, msg?: string) {
+    this.nestLogger.log(msg ?? String(obj));
+  }
+  debug(obj: unknown, msg?: string) {
+    this.nestLogger.log(msg ?? String(obj));
+  }
+  info(obj: unknown, msg?: string) {
+    this.nestLogger.log(msg ?? String(obj));
+  }
+  warn(obj: unknown, msg?: string) {
+    this.nestLogger.warn(msg ?? String(obj));
+  }
+  error(obj: unknown, msg?: string) {
+    this.nestLogger.error(msg ?? String(obj));
+  }
+}
+
+@Injectable()
+export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(WhatsAppService.name);
+  private readonly baileysLogger = new BaileysLoggerAdapter(
+    new Logger(WhatsAppService.name),
+  );
+  private readonly sessions = new Map<string, WhatsAppSession>();
+  private readonly reconnectTimers = new Map<string, NodeJS.Timeout>();
+  private readonly typingByJid = new Map<string, number>(); // key: `${businessId}:${jid}` -> last composing timestamp
+  private readonly pendingBatches = new Map<
+    string,
+    {
+      timer: NodeJS.Timeout;
+      firstMessageAt: number;
+      senderJid: string;
+      rawRemoteJid: string;
+      businessId: string;
+      channelId: string;
+      conversationId: string;
+      lastNormalized: NormalizedMessage;
+      texts: string[];
+    }
+  >();
+  private static readonly DEBOUNCE_QUIET_MS = 3500;
+  private static readonly TYPING_RECHECK_MS = 2500;
+  private static readonly TYPING_ACTIVE_WINDOW_MS = 8000;
+  private static readonly MAX_BATCH_WAIT_MS = 28000;
+  private directMessageHandler:
+    | ((data: {
+        message: NormalizedMessage;
+        conversationId: string;
+        channelId: string;
+        businessId: string;
+      }) => Promise<unknown>)
+    | null = null;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly configService: ConfigService,
+    private readonly realtimeGateway: RealtimeGateway,
+    @InjectQueue('messaging-queue') private readonly messageQueue: Queue,
+  ) {}
+
+  setDirectMessageHandler(
+    handler: (data: {
+      message: NormalizedMessage;
+      conversationId: string;
+      channelId: string;
+      businessId: string;
+    }) => Promise<unknown>,
+  ) {
+    this.directMessageHandler = handler;
+  }
+
+  onModuleInit() {
+    this.logger.log('WhatsApp Baileys service initialized');
+    void this.restorePairedSessions();
+  }
+
+  onModuleDestroy() {
+    for (const timer of this.reconnectTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.reconnectTimers.clear();
+    for (const batch of this.pendingBatches.values()) {
+      clearTimeout(batch.timer);
+    }
+    this.pendingBatches.clear();
+    for (const session of this.sessions.values()) {
+      session.socket?.destroy().catch(() => {});
+    }
+    this.sessions.clear();
+  }
+
+  private async restorePairedSessions() {
+    const sessionsRoot = path.join(process.cwd(), 'sessions');
+    if (!fs.existsSync(sessionsRoot)) return;
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(sessionsRoot, { withFileTypes: true });
+    } catch (error: any) {
+      this.logger.warn(`Could not scan WhatsApp sessions directory: ${error?.message}`);
+      return;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const businessId = entry.name;
+      const credsPath = path.join(sessionsRoot, businessId, 'creds.json');
+      if (!fs.existsSync(credsPath)) continue;
+
+      try {
+        const creds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+        if (!creds?.me) continue;
+
+        const channel = await this.prisma.channel.findFirst({
+          where: { businessId, type: ChannelType.WHATSAPP },
+        });
+        if (!channel || channel.status === ChannelStatus.DISCONNECTED) continue;
+
+        this.logger.log(`Restoring paired WhatsApp session for business ${businessId}`);
+        await this.createInstance(
+          businessId,
+          channel.instanceName || `agency_${businessId.slice(0, 8)}`,
+        );
+      } catch (error: any) {
+        this.logger.warn(
+          `Failed to restore WhatsApp session for business ${businessId}: ${error?.message}`,
+        );
+      }
+    }
+  }
+
+  private getSessionKey(businessId: string): string {
+    return `whatsapp_${businessId}`;
+  }
+
+  private getSessionFolder(businessId: string): string {
+    return path.join(process.cwd(), 'sessions', businessId);
+  }
+
+  private toPublicChannel(channel: any) {
+    const { credentials: _credentials, ...safe } = channel;
+    return safe;
+  }
+
+  /* =========================================================================
+   * Connection lifecycle
+   * ========================================================================= */
+
+  async createInstance(businessId: string, instanceName: string) {
+    const business = await this.prisma.business.findUnique({
+      where: { id: businessId },
+      include: {
+        subscriptions: { orderBy: { createdAt: 'desc' }, take: 1 },
+      },
+    });
+
+    if (!business) {
+      throw new NotFoundException('Business not found');
+    }
+
+    const subscription = business.subscriptions[0];
+    const periodEnd = subscription?.currentPeriodEnd || subscription?.renewalDate;
+    if (
+      subscription &&
+      (['CANCELLED', 'PAST_DUE', 'EXPIRED', 'PAUSED'].includes(subscription.status) ||
+        (periodEnd && periodEnd < new Date()))
+    ) {
+      throw new BadRequestException(
+        'An active subscription is required to connect WhatsApp',
+      );
+    }
+
+    let channel = await this.prisma.channel.findFirst({
+      where: { businessId, type: ChannelType.WHATSAPP },
+    });
+    if (!channel) {
+      const maxChannels = subscription?.maxChannels || 2;
+      const connectedChannels = await this.prisma.channel.count({
+        where: {
+          businessId,
+          status: { in: [ChannelStatus.CONNECTED, ChannelStatus.QR_READY, 'PENDING'] },
+        },
+      });
+      if (connectedChannels >= maxChannels) {
+        throw new BadRequestException(
+          `Subscription plan allows max ${maxChannels} connected channels. Please upgrade plan.`,
+        );
+      }
+    }
+
+    const existingSession = this.sessions.get(this.getSessionKey(businessId));
+    if (existingSession && existingSession.socket) {
+      const status =
+        existingSession.socket.status === 'open' ? 'connected' : 'connecting';
+      return {
+        instanceName,
+        status,
+        qrCode: existingSession.qrCode,
+        pairedNumber: existingSession.pairedNumber,
+      };
+    }
+
+    // Ensure a Channel row exists for this business (created up-front so the UI
+    // has a stable channel id to poll QR/status against).
+    if (!channel) {
+      channel = await this.prisma.channel.create({
+        data: {
+          businessId,
+          type: ChannelType.WHATSAPP,
+          authMode: ChannelAuthMode.BAILEYS,
+          name: instanceName,
+          status: ChannelStatus.QR_READY,
+          instanceName,
+          lastSyncAt: new Date(),
+        },
+      });
+      this.realtimeGateway.emitChannelStatusChange(
+        businessId,
+        this.toPublicChannel(channel),
+      );
+    }
+
+    const session: WhatsAppSession = {
+      id: businessId,
+      businessId,
+      socket: null,
+      isConnecting: true,
+      qrCode: null,
+      pairedNumber: null,
+    };
+    this.sessions.set(this.getSessionKey(businessId), session);
+
+    try {
+      const { state: authState, saveCreds } = await useMultiFileAuthState(
+        this.getSessionFolder(businessId),
+      );
+
+      const socket = makeWASocket({
+        printQRInTerminal: false,
+        auth: authState,
+        logger: this.baileysLogger,
+      });
+
+      this.setupSocketEvents(socket, businessId, saveCreds);
+      session.socket = socket;
+      session.isConnecting = true;
+
+      // `makeWASocket` connects by itself (autoConnect: true). The real pairing
+      // QR arrives asynchronously via `connection.update` -> `qr`.
+    } catch (error: any) {
+      session.isConnecting = false;
+      this.logger.error(
+        `Failed to start WhatsApp socket for business ${businessId}: ${error?.message}`,
+      );
+    }
+
+    return {
+      instanceName,
+      status: 'qr_ready',
+      qrCode: null,
+      pairedNumber: null,
+    };
+  }
+
+  private setupSocketEvents(
+    socket: WASocket,
+    businessId: string,
+    saveCreds: () => Promise<void>,
+  ) {
+    const sessionKey = this.getSessionKey(businessId);
+    const session = this.sessions.get(sessionKey);
+
+    socket.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      // --- Real pairing QR (shown on "Link a Device" scan screen) ---
+      if (qr) {
+        try {
+          const qrCode = await qrcode.toDataURL(qr, {
+            type: 'png',
+            margin: 1,
+          });
+          session!.qrCode = qrCode;
+          session!.isConnecting = true;
+          this.logger.log(`WhatsApp pairing QR generated for business ${businessId}`);
+
+          const channel = await this.prisma.channel.findFirst({
+            where: { businessId, type: ChannelType.WHATSAPP },
+          });
+          if (channel) {
+            await this.prisma.channel.update({
+              where: { id: channel.id },
+              data: {
+                status: ChannelStatus.QR_READY,
+                qrCode: qrCode,
+                lastSyncAt: new Date(),
+              },
+            });
+            this.realtimeGateway.emitChannelStatusChange(businessId, {
+              ...this.toPublicChannel(channel),
+              status: ChannelStatus.QR_READY,
+              qrCode,
+            });
+          }
+        } catch (err: any) {
+          this.logger.error(
+            `Failed to render WhatsApp QR for ${businessId}: ${err?.message}`,
+          );
+        }
+      }
+
+      // --- Socket opened (already paired / pairing completed) ---
+      if (connection === 'open') {
+        session!.isConnecting = false;
+        session!.qrCode = null;
+        session!.pairedNumber = socket.authState.creds.me?.id || null;
+
+        const channel = await this.prisma.channel.findFirst({
+          where: { businessId, type: ChannelType.WHATSAPP },
+        });
+        if (channel) {
+          await this.prisma.channel.update({
+            where: { id: channel.id },
+            data: {
+              status: ChannelStatus.CONNECTED,
+              qrCode: null,
+              externalAccountId: socket.authState.creds.me?.id || null,
+              connectedAt: new Date(),
+              lastSyncAt: new Date(),
+              credentials: {
+                ...(channel.credentials as Record<string, unknown> || {}),
+                pairedNumber: socket.authState.creds.me?.id,
+                platform: socket.authState.creds.platform,
+              },
+            },
+          });
+          this.logger.log(`WhatsApp connected for business ${businessId}`);
+          this.realtimeGateway.emitChannelStatusChange(businessId, {
+            ...this.toPublicChannel(channel),
+            status: ChannelStatus.CONNECTED,
+            pairedNumber: socket.authState.creds.me?.id,
+            externalAccountId: socket.authState.creds.me?.id,
+          });
+        }
+      }
+
+      // --- Connection closed ---
+      if (connection === 'close') {
+        session!.isConnecting = true;
+        const disconnectError = lastDisconnect?.error as
+          | { output?: { statusCode?: number } }
+          | undefined;
+        const statusCode = disconnectError?.output?.statusCode;
+        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+        if (shouldReconnect) {
+          this.logger.warn(
+            `WhatsApp disconnected for business ${businessId}, reconnecting in 5s...`,
+          );
+          const existingTimer = this.reconnectTimers.get(businessId);
+          if (existingTimer) clearTimeout(existingTimer);
+          const timer = setTimeout(() => {
+            this.reconnectTimers.delete(businessId);
+            void this.reconnect(businessId);
+          }, 5000);
+          this.reconnectTimers.set(businessId, timer);
+        } else {
+          this.logger.log(
+            `WhatsApp logged out for business ${businessId}; not auto-reconnecting`,
+          );
+          const channel = await this.prisma.channel.findFirst({
+            where: { businessId, type: ChannelType.WHATSAPP },
+          });
+          if (channel) {
+            await this.prisma.channel.update({
+              where: { id: channel.id },
+              data: {
+                status: ChannelStatus.DISCONNECTED,
+                qrCode: null,
+                externalAccountId: null,
+                credentials: null,
+              },
+            });
+            this.realtimeGateway.emitChannelStatusChange(businessId, {
+              ...this.toPublicChannel(channel),
+              status: ChannelStatus.DISCONNECTED,
+            });
+          }
+        }
+      }
+    });
+
+    socket.ev.on('creds.update', async () => {
+      // Persist credentials to both the on-disk auth state and the database.
+      try {
+        await saveCreds();
+        const channel = await this.prisma.channel.findFirst({
+          where: { businessId, type: ChannelType.WHATSAPP },
+        });
+        if (channel) {
+          await this.prisma.channel.update({
+            where: { id: channel.id },
+            data: {
+              credentials: this.sanitizeCredentials(socket.authState.creds),
+              lastSyncAt: new Date(),
+            },
+          });
+        }
+      } catch (error: any) {
+        this.logger.error(
+          `Failed to save WhatsApp credentials for ${businessId}: ${error?.message}`,
+        );
+      }
+    });
+
+    socket.ev.on('messages.upsert', async (event) => {
+      try {
+        await this.handleIncomingMessage(socket, event, businessId);
+      } catch (err: any) {
+        this.logger.error(
+          `Error handling inbound WhatsApp messages for ${businessId}: ${err?.message}`,
+          err?.stack,
+        );
+      }
+    });
+
+    socket.ev.on('messages.update', async (messages) => {
+      for (const msg of messages) {
+        await this.handleMessageStatusUpdate(msg, businessId);
+      }
+    });
+
+    socket.ev.on('presence.update', (update) => {
+      const jid = update?.id;
+      if (!jid || !update?.presences) return;
+      const entries = Object.values(update.presences) as Array<{ lastKnownPresence?: string }>;
+      const isTyping = entries.some((p) => p?.lastKnownPresence === 'composing');
+      const key = `${businessId}:${jid}`;
+      if (isTyping) {
+        this.typingByJid.set(key, Date.now());
+      } else {
+        this.typingByJid.delete(key);
+      }
+    });
+  }
+
+  private isContactTyping(businessId: string, jids: string[]): boolean {
+    const now = Date.now();
+    for (const jid of jids) {
+      if (!jid) continue;
+      const last = this.typingByJid.get(`${businessId}:${jid}`);
+      if (last && now - last < WhatsAppService.TYPING_ACTIVE_WINDOW_MS) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private queueBatchedReply(params: {
+    businessId: string;
+    channelId: string;
+    conversationId: string;
+    senderJid: string;
+    rawRemoteJid: string;
+    normalized: NormalizedMessage;
+  }) {
+    const key = `${params.businessId}:${params.conversationId}`;
+    const existing = this.pendingBatches.get(key);
+    const piece = (params.normalized.text || '').trim();
+
+    if (existing) {
+      clearTimeout(existing.timer);
+      if (piece) existing.texts.push(piece);
+      existing.lastNormalized = params.normalized;
+      existing.timer = setTimeout(() => {
+        void this.tryFlushBatch(key);
+      }, WhatsAppService.DEBOUNCE_QUIET_MS);
+      this.logger.log(
+        `Batched message for conversation ${params.conversationId} (${existing.texts.length} pending)`,
+      );
+      return;
+    }
+
+    const batch = {
+      timer: setTimeout(() => {
+        void this.tryFlushBatch(key);
+      }, WhatsAppService.DEBOUNCE_QUIET_MS),
+      firstMessageAt: Date.now(),
+      senderJid: params.senderJid,
+      rawRemoteJid: params.rawRemoteJid,
+      businessId: params.businessId,
+      channelId: params.channelId,
+      conversationId: params.conversationId,
+      lastNormalized: params.normalized,
+      texts: piece ? [piece] : [],
+    };
+    this.pendingBatches.set(key, batch);
+  }
+
+  private async tryFlushBatch(key: string) {
+    const batch = this.pendingBatches.get(key);
+    if (!batch) return;
+
+    const elapsed = Date.now() - batch.firstMessageAt;
+    const typing = this.isContactTyping(batch.businessId, [
+      batch.senderJid,
+      batch.rawRemoteJid,
+    ]);
+
+    if (typing && elapsed < WhatsAppService.MAX_BATCH_WAIT_MS) {
+      this.logger.log(
+        `Customer still typing on conversation ${batch.conversationId}; delaying reply (elapsed=${elapsed}ms)`,
+      );
+      batch.timer = setTimeout(() => {
+        void this.tryFlushBatch(key);
+      }, WhatsAppService.TYPING_RECHECK_MS);
+      return;
+    }
+
+    this.pendingBatches.delete(key);
+
+    const combinedText = batch.texts.join('\n').trim();
+    const combinedNormalized: NormalizedMessage = {
+      ...batch.lastNormalized,
+      text: combinedText || batch.lastNormalized.text,
+    };
+
+    const jobData = {
+      message: combinedNormalized,
+      conversationId: batch.conversationId,
+      channelId: batch.channelId,
+      businessId: batch.businessId,
+    };
+
+    // BullMQ forbids ":" in custom jobId values, so hash it like WebhookController does.
+    const jobId = createHash('sha256')
+      .update(`baileys:${batch.channelId}:${combinedNormalized.externalId}`)
+      .digest('hex');
+
+    this.logger.log(
+      `Flushing ${Math.max(1, batch.texts.length)} batched message(s) for conversation ${batch.conversationId} (waited=${elapsed}ms)`,
+    );
+
+    try {
+      await this.enqueueWithTimeout(jobData, jobId, 2000);
+    } catch (queueError: any) {
+      this.logger.warn(
+        `Could not enqueue inbound WhatsApp message to BullMQ (${queueError?.message}); falling back to direct processing.`,
+      );
+      if (this.directMessageHandler) {
+        this.directMessageHandler(jobData).catch((directError: any) => {
+          this.logger.error(
+            `Direct WhatsApp auto-reply failed for conversation ${batch.conversationId}: ${directError?.message}`,
+          );
+        });
+      }
+    }
+  }
+
+  private sanitizeCredentials(creds: any): any {
+    // Strip binary fields that Prisma JSON cannot serialize.
+    const sanitized: any = { ...creds };
+    for (const key of Object.keys(sanitized)) {
+      const value = sanitized[key];
+      if (value instanceof Uint8Array || Buffer.isBuffer(value)) {
+        sanitized[key] = Buffer.from(value).toString('base64');
+      } else if (Array.isArray(value)) {
+        sanitized[key] = value.map((v) =>
+          v instanceof Uint8Array || Buffer.isBuffer(v)
+            ? Buffer.from(v).toString('base64')
+            : v,
+        );
+      } else if (value && typeof value === 'object') {
+        sanitized[key] = this.sanitizeCredentials(value);
+      }
+    }
+    return sanitized;
+  }
+
+  /* =========================================================================
+   * Inbound messages -> DB + BullMQ AI pipeline
+   * ========================================================================= */
+
+  private parseMessageTimestamp(rawTimestamp: unknown): Date {
+    if (rawTimestamp == null) return new Date();
+    const numeric =
+      typeof rawTimestamp === 'object' &&
+      rawTimestamp !== null &&
+      typeof (rawTimestamp as { toNumber?: () => number }).toNumber === 'function'
+        ? (rawTimestamp as { toNumber: () => number }).toNumber()
+        : Number(rawTimestamp);
+    if (!Number.isFinite(numeric) || numeric <= 0) return new Date();
+    return new Date(numeric < 1e11 ? numeric * 1000 : numeric);
+  }
+
+  private unwrapMessageContent(rawMessage: any): any {
+    let message = rawMessage;
+    for (let depth = 0; depth < 4 && message; depth++) {
+      if (message.ephemeralMessage?.message) {
+        message = message.ephemeralMessage.message;
+      } else if (message.viewOnceMessage?.message) {
+        message = message.viewOnceMessage.message;
+      } else if (message.viewOnceMessageV2?.message) {
+        message = message.viewOnceMessageV2.message;
+      } else if (message.documentWithCaptionMessage?.message) {
+        message = message.documentWithCaptionMessage.message;
+      } else {
+        break;
+      }
+    }
+    return message;
+  }
+
+  private async handleIncomingMessage(
+    socket: WASocket,
+    event: any,
+    businessId: string,
+  ) {
+    const count = Array.isArray(event?.messages) ? event.messages.length : 0;
+    this.logger.log(
+      `WhatsApp messages.upsert received for business ${businessId} (type=${event?.type}, count=${count})`,
+    );
+
+    // Only auto-reply to live incoming messages, not historical sync batches.
+    if (event?.type && event.type !== 'notify') return;
+    if (!Array.isArray(event?.messages)) return;
+
+    for (const msg of event.messages) {
+      if (msg.key?.fromMe) continue; // skip our own messages
+
+      const message = this.unwrapMessageContent(msg.message);
+      if (!message) continue;
+
+      const rawRemoteJid = String(msg.key.remoteJid || '');
+      const remoteJidAlt = String(msg.key.remoteJidAlt || '');
+      const sender =
+        rawRemoteJid.endsWith('@lid') && remoteJidAlt.endsWith('@s.whatsapp.net')
+          ? remoteJidAlt
+          : rawRemoteJid;
+      const isGroup = rawRemoteJid.endsWith('@g.us');
+      const phoneNumber = isGroup ? msg.key.participant : sender;
+
+      if (!phoneNumber) continue;
+
+      // Ignore groups and broadcast/status updates (1:1 chats only).
+      if (isGroup || rawRemoteJid === 'status@broadcast' || rawRemoteJid.endsWith('@newsletter')) continue;
+
+      if (msg.key.id) {
+        const duplicate = await this.prisma.message.findFirst({
+          where: { businessId, externalMessageId: msg.key.id },
+          select: { id: true },
+        });
+        if (duplicate) continue;
+      }
+
+      let text = '';
+      let mediaUrl: string | null = null;
+      let mediaType: string | null = null;
+      let contentType = 'TEXT';
+
+      if (message.conversation) {
+        contentType = 'TEXT';
+        text = message.conversation;
+      } else if (message.extendedTextMessage?.text) {
+        contentType = 'TEXT';
+        text = message.extendedTextMessage.text;
+      } else if (message.imageMessage) {
+        contentType = 'IMAGE';
+        mediaType = 'image';
+        try {
+          mediaUrl = await this.downloadAndStoreMedia(socket, msg, businessId);
+        } catch (err: any) {
+          this.logger.error(`Failed to download image: ${err?.message}`);
+        }
+      } else if (message.videoMessage) {
+        contentType = 'VIDEO';
+        mediaType = 'video';
+        try {
+          mediaUrl = await this.downloadAndStoreMedia(socket, msg, businessId);
+        } catch (err: any) {
+          this.logger.error(`Failed to download video: ${err?.message}`);
+        }
+      } else if (message.audioMessage) {
+        contentType = 'AUDIO';
+        mediaType = 'audio';
+        try {
+          mediaUrl = await this.downloadAndStoreMedia(socket, msg, businessId);
+        } catch (err: any) {
+          this.logger.error(`Failed to download audio: ${err?.message}`);
+        }
+      } else if (message.documentMessage) {
+        contentType = 'DOCUMENT';
+        mediaType = 'document';
+        try {
+          mediaUrl = await this.downloadAndStoreMedia(socket, msg, businessId);
+        } catch (err: any) {
+          this.logger.error(`Failed to download document: ${err?.message}`);
+        }
+      }
+
+      // Find or create channel
+      let channel = await this.prisma.channel.findFirst({
+        where: { businessId, type: ChannelType.WHATSAPP },
+      });
+      if (!channel) {
+        channel = await this.prisma.channel.create({
+          data: {
+            businessId,
+            type: ChannelType.WHATSAPP,
+            authMode: ChannelAuthMode.BAILEYS,
+            name: `WhatsApp ${phoneNumber}`,
+            instanceName: socket.authState.creds.me?.id || phoneNumber,
+            status: ChannelStatus.CONNECTED,
+            externalAccountId: socket.authState.creds.me?.id || null,
+            credentials: this.sanitizeCredentials(socket.authState.creds),
+            lastSyncAt: new Date(),
+          },
+        });
+      }
+
+      // Find or create contact
+      const cleanPhone = phoneNumber.replace('@s.whatsapp.net', '');
+      let contact = await this.prisma.contact.findFirst({
+        where: { businessId, externalId: phoneNumber },
+      });
+      if (!contact) {
+        contact = await this.prisma.contact.create({
+          data: {
+            businessId,
+            externalId: phoneNumber,
+            platformId: phoneNumber,
+            platform: ChannelType.WHATSAPP,
+            name: cleanPhone,
+            phone: cleanPhone,
+          },
+        });
+      }
+
+      // Find or create conversation
+      let conversation = await this.prisma.conversation.findFirst({
+        where: { businessId, channelId: channel.id, contactId: contact.id },
+      });
+      const messageTs = this.parseMessageTimestamp(msg.messageTimestamp);
+      if (!conversation) {
+        conversation = await this.prisma.conversation.create({
+          data: {
+            businessId,
+            channelId: channel.id,
+            contactId: contact.id,
+            platform: ChannelType.WHATSAPP,
+            status: 'OPEN',
+            lastMessageAt: messageTs,
+            unreadCount: 1,
+          },
+        });
+      } else {
+        await this.prisma.conversation.update({
+          where: { id: conversation.id },
+          data: {
+            lastMessageAt: messageTs,
+            unreadCount: { increment: 1 },
+          },
+        });
+      }
+
+      // Save inbound message
+      const savedMessage = await this.prisma.message.create({
+        data: {
+          conversationId: conversation.id,
+          businessId,
+          externalMessageId: msg.key.id || null,
+          senderType: 'CONTACT',
+          content: text || `[${contentType}]`,
+          mediaUrl,
+          mediaType: mediaType || null,
+          direction: 'INBOUND',
+          status: 'DELIVERED',
+          createdAt: messageTs,
+          metadata: {
+            source: 'baileys',
+            isGroup,
+            timestamp: msg.messageTimestamp,
+          } as any,
+        },
+      });
+
+      // Emit realtime events to the dashboard so both new chats and new messages show immediately
+      this.realtimeGateway.emitConversationUpdated(businessId, {
+        ...conversation,
+        lastMessageAt: messageTs,
+        contact,
+        channel: {
+          id: channel.id,
+          name: channel.name,
+          type: channel.type,
+          status: channel.status,
+        },
+        messages: [savedMessage],
+      });
+      this.realtimeGateway.emitNewMessage(businessId, conversation.id, {
+        id: savedMessage.id,
+        conversationId: conversation.id,
+        content: savedMessage.content,
+        senderType: 'CONTACT',
+        senderExternalId: phoneNumber,
+        timestamp: savedMessage.createdAt,
+        mediaUrl,
+        mediaType,
+        direction: 'INBOUND',
+      });
+
+      this.logger.log(
+        `Saved inbound WhatsApp message ${savedMessage.id} (conversation=${conversation.id}, from=${phoneNumber}, type=${contentType})`,
+      );
+
+      // Enqueue into the BullMQ AI pipeline (same path Evolution webhook uses)
+      // so the customer gets an AI reply and images get analyzed.
+      const normalized: NormalizedMessage = {
+        id: `wa_${msg.key.id || Date.now()}`,
+        externalId: msg.key.id || `wa_${Date.now()}`,
+        businessId,
+        channelId: channel.id,
+        channelType: 'WHATSAPP',
+        senderExternalId: phoneNumber,
+        senderName: msg.pushName || undefined,
+        recipientExternalId: socket.authState.creds.me?.id || 'business',
+        direction: 'INBOUND',
+        contentType: contentType as NormalizedMessage['contentType'],
+        text: text.trim() || undefined,
+        media: mediaUrl
+          ? {
+              url: mediaUrl,
+              mimeType:
+                mediaType === 'image'
+                  ? 'image/jpeg'
+                  : mediaType === 'video'
+                    ? 'video/mp4'
+                    : mediaType === 'audio'
+                      ? 'audio/ogg'
+                      : 'application/octet-stream',
+            }
+          : undefined,
+        isFromMe: false,
+        timestamp: messageTs,
+        rawPayload: {
+          source: 'baileys',
+          event: 'messages.upsert',
+          externalId: msg.key.id,
+          contentType,
+        },
+      };
+
+      // Batch rapid messages & respect typing indicator before dispatching ONE combined AI reply.
+      this.queueBatchedReply({
+        businessId,
+        channelId: channel.id,
+        conversationId: conversation.id,
+        senderJid: phoneNumber,
+        rawRemoteJid,
+        normalized,
+      });
+    }
+  }
+
+  private async enqueueWithTimeout(
+    jobData: {
+      message: NormalizedMessage;
+      conversationId: string;
+      channelId: string;
+      businessId: string;
+    },
+    jobId: string,
+    timeoutMs: number,
+  ) {
+    // BullMQ queues buffer commands indefinitely when Redis is offline unless we fail fast.
+    const readyPromise = this.messageQueue.waitUntilReady();
+    readyPromise.catch(() => {});
+    let readyTimeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        readyPromise,
+        new Promise<never>((_, reject) => {
+          readyTimeout = setTimeout(
+            () => reject(new Error(`BullMQ Redis backend not ready after ${timeoutMs}ms`)),
+            timeoutMs,
+          );
+        }),
+      ]);
+    } finally {
+      if (readyTimeout) clearTimeout(readyTimeout);
+    }
+
+    const addPromise = this.messageQueue.add('process-inbound-whatsapp', jobData, {
+      jobId,
+      attempts: 3,
+      backoff: { type: 'exponential', delay: 2000 },
+      removeOnComplete: true,
+      removeOnFail: true,
+    });
+    addPromise.catch(() => {});
+    let addTimeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        addPromise,
+        new Promise<never>((_, reject) => {
+          addTimeout = setTimeout(
+            () => reject(new Error(`BullMQ enqueue timed out after ${timeoutMs}ms (Redis unavailable?)`)),
+            timeoutMs,
+          );
+        }),
+      ]);
+    } finally {
+      if (addTimeout) clearTimeout(addTimeout);
+    }
+  }
+
+  private async handleMessageStatusUpdate(msg: any, businessId: string) {
+    const externalId = msg.key.id;
+    if (!externalId) return;
+
+    const message = await this.prisma.message.findFirst({
+      where: { businessId, externalMessageId: externalId },
+    });
+    if (!message) return;
+
+    const status =
+      msg.status === 'read' ? 'READ' : msg.status === 'delivered' ? 'DELIVERED' : message.status;
+    await this.prisma.message.update({
+      where: { id: message.id },
+      data: { status },
+    });
+  }
+
+  private async downloadAndStoreMedia(
+    socket: WASocket,
+    waMessage: any,
+    businessId: string,
+  ): Promise<string> {
+    // `waMessage` is the full WAMessage (key + message) that baileys expects.
+    const buffer = await socket.downloadMediaMessage(waMessage, 'buffer', {});
+    const fileName = `whatsapp_${businessId}_${Date.now()}`;
+    const uploadDir = path.join(
+      process.cwd(),
+      'uploads',
+      'whatsapp',
+      businessId,
+    );
+    if (!fs.existsSync(uploadDir)) {
+      fs.mkdirSync(uploadDir, { recursive: true });
+    }
+    const filePath = path.join(uploadDir, fileName);
+    fs.writeFileSync(filePath, buffer);
+    return `/uploads/whatsapp/${businessId}/${fileName}`;
+  }
+
+  /* =========================================================================
+   * Outbound messages
+   * ========================================================================= */
+
+  getPairedPhoneDigits(businessId: string): string | null {
+    const session = this.sessions.get(this.getSessionKey(businessId));
+    const raw = session?.pairedNumber || session?.socket?.authState?.creds?.me?.id;
+    if (!raw) return null;
+    const base = raw.split('@')[0]?.split(':')[0] || '';
+    const digits = base.replace(/\D/g, '');
+    return digits || null;
+  }
+
+  async sendPresence(
+    businessId: string,
+    number: string,
+    presence: 'composing' | 'paused',
+  ) {
+    try {
+      const session = this.sessions.get(this.getSessionKey(businessId));
+      if (!session?.socket || session.socket.status !== 'open') return;
+      const cleanNumber = number.includes('@') ? number : `${number}@s.whatsapp.net`;
+      await session.socket.sendPresenceUpdate(presence, cleanNumber);
+    } catch {
+      // Non-critical visual indicator
+    }
+  }
+
+  async sendText(businessId: string, number: string, text: string) {
+    const session = this.sessions.get(this.getSessionKey(businessId));
+    if (!session?.socket || session.socket.status !== 'open') {
+      throw new ServiceUnavailableException(
+        'WhatsApp is not connected. Please scan the QR code first.',
+      );
+    }
+
+    const cleanNumber = number.includes('@') ? number : `${number}@s.whatsapp.net`;
+    const result = await session.socket.sendMessage(cleanNumber, { text });
+    this.logger.log(
+      `Sent WhatsApp text to ${cleanNumber} (business=${businessId}, messageId=${result?.key?.id || 'n/a'}, length=${text.length})`,
+    );
+    return { success: true, messageId: result?.key?.id, timestamp: new Date() };
+  }
+
+  async sendMedia(
+    businessId: string,
+    number: string,
+    mediaUrl: string,
+    caption?: string,
+  ) {
+    const session = this.sessions.get(this.getSessionKey(businessId));
+    if (!session?.socket || session.socket.status !== 'open') {
+      throw new ServiceUnavailableException(
+        'WhatsApp is not connected. Please scan the QR code first.',
+      );
+    }
+
+    const cleanNumber = number.includes('@') ? number : `${number}@s.whatsapp.net`;
+    const result = await session.socket.sendMessage(cleanNumber, {
+      image: { url: mediaUrl },
+      caption,
+    });
+    return { success: true, messageId: result?.key?.id, timestamp: new Date() };
+  }
+
+  async requestPairingCode(businessId: string, phoneNumber: string) {
+    let session = this.sessions.get(this.getSessionKey(businessId));
+    if (!session?.socket) {
+      await this.createInstance(businessId, 'WhatsApp Business');
+      session = this.sessions.get(this.getSessionKey(businessId));
+    }
+    if (!session?.socket) {
+      throw new ServiceUnavailableException(
+        'WhatsApp socket could not be started. Try again.',
+      );
+    }
+
+    const digits = phoneNumber.replace(/\D/g, '');
+    if (digits.length < 7 || digits.length > 15) {
+      throw new BadRequestException('Invalid phone number. Include country code (e.g. 919876543210)');
+    }
+
+    // Wait up to 5 seconds if socket is still initializing
+    let attempts = 0;
+    while (!session.socket && attempts < 10) {
+      await new Promise((r) => setTimeout(r, 500));
+      attempts++;
+    }
+
+    const pairingCode = await session.socket.requestPairingCode(
+      `${digits}@s.whatsapp.net`,
+    );
+    return { pairingCode, phone: `+${digits}` };
+  }
+
+  /* =========================================================================
+   * Query helpers used by the controller / UI
+   * ========================================================================= */
+
+  async getQRCode(businessId: string) {
+    const session = this.sessions.get(this.getSessionKey(businessId));
+    if (!session) {
+      return { qrCode: null, status: 'disconnected', pairedNumber: null };
+    }
+
+    return {
+      qrCode: session.qrCode,
+      status:
+        session.socket?.status === 'open'
+          ? 'connected'
+          : session.isConnecting
+            ? 'connecting'
+            : 'disconnected',
+      pairedNumber: session.pairedNumber,
+    };
+  }
+
+  async reconnect(businessId: string) {
+    const session = this.sessions.get(this.getSessionKey(businessId));
+    if (session?.socket && session.socket.status !== 'closed') {
+      session.socket.destroy().catch(() => {});
+    }
+    this.sessions.delete(this.getSessionKey(businessId));
+
+    const channel = await this.prisma.channel.findFirst({
+      where: { businessId, type: ChannelType.WHATSAPP },
+    });
+    if (!channel) {
+      throw new NotFoundException('WhatsApp channel not found');
+    }
+
+    this.logger.log(`Reconnecting WhatsApp for business ${businessId}`);
+    return this.createInstance(businessId, channel.instanceName || `agency_${businessId.slice(0, 8)}`);
+  }
+
+  async disconnect(businessId: string) {
+    const session = this.sessions.get(this.getSessionKey(businessId));
+    if (session?.socket) {
+      await session.socket.destroy().catch(() => {});
+      session.socket = null;
+      session.isConnecting = false;
+      session.qrCode = null;
+      session.pairedNumber = null;
+    }
+
+    const channel = await this.prisma.channel.findFirst({
+      where: { businessId, type: ChannelType.WHATSAPP },
+    });
+    if (channel) {
+      await this.prisma.channel.update({
+        where: { id: channel.id },
+        data: {
+          status: ChannelStatus.DISCONNECTED,
+          qrCode: null,
+          externalAccountId: null,
+          credentials: null,
+        },
+      });
+      this.realtimeGateway.emitChannelStatusChange(businessId, {
+        ...this.toPublicChannel(channel),
+        status: ChannelStatus.DISCONNECTED,
+      });
+    }
+  }
+
+  async getStatus(businessId: string) {
+    const session = this.sessions.get(this.getSessionKey(businessId));
+    const channel = await this.prisma.channel.findFirst({
+      where: { businessId, type: ChannelType.WHATSAPP },
+    });
+
+    return {
+      connected: session?.socket?.status === 'open' || false,
+      pairedNumber:
+        session?.pairedNumber || channel?.externalAccountId || null,
+      status:
+        session?.socket?.status === 'open'
+          ? 'connected'
+          : channel?.status || 'disconnected',
+      qrCode: session?.qrCode || null,
+    };
+  }
+}

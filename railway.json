@@ -1,0 +1,19 @@
+{
+  "$schema": "https://railway.app/railway.schema.json",
+  "build": {
+    "builder": "NIXPACKS",
+    "buildCommand": "pnpm --filter @agencybot/shared build && pnpm prisma:generate && pnpm build",
+    "watchPatterns": [
+      "/apps/**",
+      "/packages/**"
+    ]
+  },
+  "deploy": {
+    "numReplicas": 1,
+    "startCommand": "pnpm start",
+    "healthcheckPath": "/health",
+    "healthcheckTimeout": 60,
+    "restartPolicyType": "ON_FAILURE",
+    "restartPolicyMaxRetries": 10
+  }
+}

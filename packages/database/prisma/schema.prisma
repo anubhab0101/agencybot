@@ -1,0 +1,769 @@
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// =============================================================================
+// ENUMS
+// =============================================================================
+
+enum UserRole {
+  SUPER_ADMIN
+  ADMIN
+  SUPERADMIN
+  AGENCY_ADMIN
+  BUSINESS_OWNER
+  AGENT
+}
+
+enum ChannelType {
+  WHATSAPP
+  INSTAGRAM
+}
+
+enum ChannelStatus {
+  CONNECTED
+  DISCONNECTED
+  PENDING
+  ERROR
+  QR_READY
+}
+
+enum ChannelAuthMode {
+  BAILEYS
+  CLOUD_API
+  INSTAGRAM_OAUTH
+}
+
+enum KnowledgeType {
+  FAQ
+  PRODUCT
+  SERVICE
+  POLICY
+  PRICING
+  GENERAL
+}
+
+enum KnowledgeSourceType {
+  MANUAL
+  FAQ
+  DOCUMENT
+  SCRAPED
+}
+
+enum ConversationStatus {
+  ACTIVE
+  CLOSED
+  HUMAN_TAKEOVER
+  OPEN
+  TAKEN_OVER
+  SNOOZED
+}
+
+enum MessageDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum SenderType {
+  CUSTOMER
+  AI
+  HUMAN_AGENT
+  USER
+  CONTACT
+  BOT
+  SYSTEM
+}
+
+enum MessageContentType {
+  TEXT
+  IMAGE
+  AUDIO
+  VIDEO
+  DOCUMENT
+  LOCATION
+  INTERACTIVE
+}
+
+enum MessageStatus {
+  PENDING
+  QUEUED
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
+enum SubscriptionPlan {
+  STARTER
+  GROWTH
+  PREMIUM
+  CUSTOM
+  FREE
+  PRO
+  ENTERPRISE
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  PAUSED
+  CANCELLED
+  EXPIRED
+  TRIAL
+  PAST_DUE
+}
+
+enum PaymentMethod {
+  CASH
+  BANK_TRANSFER
+  UPI
+  CHEQUE
+  OTHER
+  MANUAL_TRANSFER
+  STRIPE
+  RAZORPAY
+}
+
+enum PaymentStatus {
+  RECEIVED
+  PENDING
+  OVERDUE
+  APPROVED
+  REJECTED
+}
+
+enum TriggerType {
+  KEYWORD
+  TIME_BASED
+  INTENT
+  FIRST_MESSAGE
+}
+
+enum ToolType {
+  APPOINTMENT
+  ORDER
+  INVENTORY
+  QUOTE
+  LEAD_CAPTURE
+  CUSTOM
+}
+
+enum AppointmentStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  COMPLETED
+}
+
+enum OrderStatus {
+  PENDING
+  CONFIRMED
+  PROCESSING
+  COMPLETED
+  CANCELLED
+}
+
+enum LeadStatus {
+  NEW
+  CONTACTED
+  QUALIFIED
+  CONVERTED
+  LOST
+}
+
+enum QuoteStatus {
+  DRAFT
+  SENT
+  ACCEPTED
+  REJECTED
+  EXPIRED
+}
+
+enum OrderPaymentStatus {
+  UNPAID
+  PAID
+  PARTIALLY_PAID
+  REFUNDED
+}
+
+// =============================================================================
+// MODELS
+// =============================================================================
+
+model User {
+  id           String    @id @default(uuid())
+  email        String    @unique
+  passwordHash     String
+  refreshTokenHash String?   @db.VarChar(64)
+  name             String?
+  phone            String?
+  businessId   String?
+  role         UserRole  @default(ADMIN)
+  isActive     Boolean   @default(true)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  // Relations
+  business               Business?       @relation("BusinessUsers", fields: [businessId], references: [id], onDelete: SetNull)
+  createdBusinesses      Business[]      @relation("BusinessCreatedBy")
+  assignedConversations  Conversation[]  @relation("ConversationAssignedAgent")
+  sentMessages           Message[]       @relation("MessageSenderUser")
+  recordedPayments       PaymentRecord[] @relation("PaymentRecordedBy")
+
+  @@index([email])
+  @@index([businessId])
+  @@index([role, isActive])
+}
+
+model Business {
+  id                 String   @id @default(uuid())
+  name               String
+  slug               String   @unique
+  industry           String?
+  description        String?  @db.Text
+  isActive           Boolean  @default(true)
+  active             Boolean  @default(true)
+  automationEnabled  Boolean  @default(true)
+  timezone           String   @default("UTC")
+  logo               String?
+  settings           Json?
+  createdById        String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  // Relations
+  createdBy           User?               @relation("BusinessCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  users               User[]              @relation("BusinessUsers")
+  profile             BusinessProfile?
+  channels            Channel[]
+  knowledgeCategories KnowledgeCategory[]
+  knowledgeEntries    KnowledgeEntry[]
+  knowledgeChunks     KnowledgeChunk[]
+  agentConfig         AgentConfig?
+  contacts            Contact[]
+  conversations       Conversation[]
+  messages            Message[]
+  subscriptions       Subscription[]
+  payments            Payment[]
+  paymentRecords      PaymentRecord[]
+  products            Product[]
+  quotes              Quote[]
+  automationRules     AutomationRule[]
+  businessTools       BusinessTool[]
+  appointments        Appointment[]
+  orders              Order[]
+  leads               Lead[]
+
+  @@index([slug])
+  @@index([createdById])
+  @@index([isActive])
+  @@index([active])
+}
+
+model BusinessProfile {
+  id                     String   @id @default(uuid())
+  businessId             String   @unique
+  business               Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  operatingHours         Json?
+  contactInfo            Json?
+  address                String?  @db.Text
+  website                String?
+  policies               Json?
+  customFields           Json?
+  aiInstructions         String?  @db.Text
+  greetingMessage        String?  @db.Text
+  fallbackMessage        String?  @db.Text
+  humanHandoffMessage    String?  @db.Text
+  defaultLanguage        String   @default("en")
+  supportedLanguages     Json?
+  tone                   String   @default("professional")
+  maxConversationHistory Int      @default(10)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+}
+
+model Channel {
+  id                String          @id @default(uuid())
+  businessId        String
+  business          Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  type              ChannelType
+  status            ChannelStatus   @default(PENDING)
+  authMode          ChannelAuthMode
+  name              String?
+  externalAccountId String?
+  credentials       Json?
+  instanceName      String?
+  qrCode            String?         @db.Text
+  metadata          Json?
+  automationEnabled Boolean         @default(true)
+  connectedAt       DateTime?
+  lastActiveAt      DateTime?
+  lastSyncAt        DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  // Relations
+  conversations Conversation[]
+
+  @@index([businessId])
+  @@index([type, status])
+  @@index([instanceName])
+}
+
+model KnowledgeCategory {
+  id          String   @id @default(uuid())
+  businessId  String
+  business    Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name        String
+  slug        String?
+  description String?  @db.Text
+  sortOrder   Int      @default(0)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Relations
+  entries KnowledgeEntry[]
+
+  @@unique([businessId, slug])
+  @@index([businessId])
+  @@index([sortOrder])
+}
+
+model KnowledgeEntry {
+  id         String            @id @default(uuid())
+  categoryId String?
+  category   KnowledgeCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  businessId String
+  business   Business          @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  title      String
+  content    String            @db.Text
+  type       KnowledgeType     @default(GENERAL)
+  sourceType KnowledgeSourceType @default(MANUAL)
+  metadata   Json?
+  isActive   Boolean           @default(true)
+  createdAt  DateTime          @default(now())
+  updatedAt  DateTime          @updatedAt
+
+  // Relations
+  chunks KnowledgeChunk[]
+
+  @@index([businessId])
+  @@index([categoryId])
+  @@index([type, isActive])
+}
+
+model KnowledgeChunk {
+  id         BigInt         @id @default(autoincrement())
+  entryId    String
+  entry      KnowledgeEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  businessId String
+  business   Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  chunkIndex Int
+  content    String         @db.Text
+  tokenCount Int?
+  metadata   Json?
+  // Vector embedding stored as serialized JSON float array string for Prisma ORM compatibility
+  // and natively operated on via TiDB Vector SQL functions (VEC_COSINE_DISTANCE, VEC_FROM_TEXT)
+  embedding  String?        @db.Text
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+
+  @@index([businessId])
+  @@index([entryId])
+  @@index([chunkIndex])
+}
+
+model AgentConfig {
+  id                      String   @id @default(uuid())
+  businessId              String   @unique
+  business                Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name                    String   @default("AI Support Assistant")
+  model                   String?
+  systemPrompt            String   @db.Text
+  llmProvider             String   @default("nvidia")
+  textModel               String   @default("nvidia/nemotron-3.5-super")
+  visionModel             String   @default("nvidia/nemotron-3.5-super-vl")
+  embeddingModel          String   @default("nvidia/nv-embedqa-e5-v5")
+  temperature             Float    @default(0.3)
+  maxResponseTokens       Int      @default(1024)
+  humanTakeoverThreshold  Float    @default(0.8)
+  enableVision            Boolean  @default(true)
+  enableFunctionCalling   Boolean  @default(true)
+  toolsEnabled            Json?
+  isActive                Boolean  @default(true)
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+}
+
+model Contact {
+  id                String      @id @default(uuid())
+  businessId        String
+  business          Business    @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  platformId        String
+  platform          ChannelType
+  externalId        String?
+  name              String?
+  phone             String?
+  email             String?
+  avatarUrl         String?     @db.Text
+  metadata          Json?
+  tags              Json?
+  preferredLanguage String?     @default("en")
+  firstSeenAt       DateTime    @default(now())
+  lastSeenAt        DateTime    @default(now())
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  // Relations
+  conversations Conversation[]
+  appointments  Appointment[]
+  orders        Order[]
+  leads         Lead[]
+  quotes        Quote[]
+
+  @@unique([businessId, platform, platformId])
+  @@unique([businessId, externalId])
+  @@index([businessId])
+  @@index([phone])
+  @@index([email])
+}
+
+model Conversation {
+  id               String             @id @default(uuid())
+  businessId       String
+  business         Business           @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  channelId        String
+  channel          Channel            @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  contactId        String
+  contact          Contact            @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  status           ConversationStatus @default(ACTIVE)
+  platform         ChannelType
+  assignedAgentId  String?
+  assignedAgent    User?              @relation("ConversationAssignedAgent", fields: [assignedAgentId], references: [id], onDelete: SetNull)
+  messageCount     Int                @default(0)
+  unreadCount      Int                @default(0)
+  humanTakeover    Boolean            @default(false)
+  detectedLanguage String?
+  lastMessageAt    DateTime?
+  humanTakeoverAt  DateTime?
+  metadata         Json?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  // Relations
+  messages     Message[]
+  appointments Appointment[]
+  orders       Order[]
+  leads        Lead[]
+  quotes       Quote[]
+
+  @@index([businessId])
+  @@index([channelId])
+  @@index([contactId])
+  @@index([status])
+  @@index([lastMessageAt])
+}
+
+model Message {
+  id                String             @id @default(uuid())
+  conversationId    String
+  conversation      Conversation       @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  businessId        String
+  business          Business           @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  direction         MessageDirection
+  senderType        SenderType
+  senderId          String?
+  senderUser        User?              @relation("MessageSenderUser", fields: [senderId], references: [id], onDelete: SetNull)
+  contentType       MessageContentType @default(TEXT)
+  content           String?            @db.Text
+  textContent       String?            @db.Text
+  mediaUrl          String?            @db.Text
+  mediaType         String?
+  mediaInfo         Json?
+  externalMessageId String?
+  status            MessageStatus      @default(SENT)
+  aiMetadata        Json?
+  metadata          Json?
+  processingTimeMs  Int?
+  createdAt         DateTime           @default(now())
+
+  @@index([conversationId])
+  @@index([businessId])
+  @@index([externalMessageId])
+  @@unique([businessId, externalMessageId])
+  @@index([createdAt])
+  @@index([direction, status])
+}
+
+model Subscription {
+  id             String             @id @default(uuid())
+  businessId     String
+  business       Business           @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  plan           SubscriptionPlan   @default(STARTER)
+  monthlyAmount  Decimal            @default(0) @db.Decimal(10, 2)
+  status         SubscriptionStatus @default(ACTIVE)
+  messageLimit             Int                @default(1000)
+  channelLimit             Int                @default(2)
+  startDate                DateTime           @default(now())
+  endDate                  DateTime?
+  nextRenewalDate          DateTime?
+  currentPeriodStart       DateTime           @default(now())
+  currentPeriodEnd         DateTime?
+  renewalDate              DateTime?
+  maxChannels              Int                @default(2)
+  maxConversationsPerMonth Int                @default(500)
+  notes                    String?            @db.Text
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  // Relations
+  payments       Payment[]
+  paymentRecords PaymentRecord[]
+
+  @@index([businessId])
+  @@index([status])
+}
+
+model Payment {
+  id             String         @id @default(uuid())
+  subscriptionId String?
+  subscription   Subscription?  @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+  businessId     String
+  business       Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  amount         Decimal        @db.Decimal(10, 2)
+  method         PaymentMethod  @default(UPI)
+  status         PaymentStatus  @default(PENDING)
+  paymentDate    DateTime?
+  dueDate        DateTime?
+  reference      String?
+  notes          String?        @db.Text
+  recordedAt     DateTime       @default(now())
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  @@index([businessId])
+  @@index([subscriptionId])
+  @@index([status])
+  @@index([paymentDate])
+}
+
+model PaymentRecord {
+  id                String          @id @default(uuid())
+  businessId        String
+  business          Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  subscriptionId    String?
+  subscription      Subscription?   @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+  amount            Decimal         @db.Decimal(10, 2)
+  currency          String          @default("USD")
+  paymentMethod     PaymentMethod   @default(MANUAL_TRANSFER)
+  status            PaymentStatus   @default(PENDING)
+  referenceNote     String?         @db.Text
+  proofUrl          String?         @db.Text
+  paidAt            DateTime?
+  verifiedByUserId  String?
+  recordedByUserId  String?
+  recordedBy        User?           @relation("PaymentRecordedBy", fields: [recordedByUserId], references: [id], onDelete: SetNull)
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  @@index([businessId])
+  @@index([subscriptionId])
+  @@index([recordedByUserId])
+  @@index([status])
+}
+
+model AutomationRule {
+  id          String      @id @default(uuid())
+  businessId  String
+  business    Business    @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name        String
+  description String?     @db.Text
+  triggerType TriggerType
+  conditions  Json
+  actions     Json
+  priority    Int         @default(0)
+  isActive    Boolean     @default(true)
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  @@index([businessId])
+  @@index([triggerType, isActive])
+}
+
+model BusinessTool {
+  id          String   @id @default(uuid())
+  businessId  String
+  business    Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name        String
+  displayName String
+  description String   @db.Text
+  inputSchema Json
+  type        ToolType
+  config      Json?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([businessId, name])
+  @@index([businessId])
+  @@index([type, isActive])
+}
+
+model Product {
+  id          String   @id @default(uuid())
+  businessId  String
+  business    Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name        String
+  sku         String?
+  description String?  @db.Text
+  category    String?
+  price       Decimal  @db.Decimal(10, 2)
+  stock       Int      @default(0)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  orderItems  OrderItem[]
+
+  @@unique([businessId, sku])
+  @@index([businessId, isActive])
+  @@index([category])
+}
+
+model Quote {
+  id             String      @id @default(uuid())
+  businessId     String
+  business       Business    @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  contactId      String?
+  contact        Contact?    @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  conversationId String?
+  conversation   Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  customerName   String
+  customerPhone  String?
+  customerEmail  String?
+  totalAmount    Decimal     @db.Decimal(10, 2)
+  currency       String      @default("USD")
+  status         QuoteStatus @default(DRAFT)
+  validUntil     DateTime
+  notes          String?     @db.Text
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+  items          QuoteItem[]
+
+  @@index([businessId])
+  @@index([contactId])
+  @@index([conversationId])
+  @@index([status, validUntil])
+}
+
+model QuoteItem {
+  id          String   @id @default(uuid())
+  quoteId     String
+  quote       Quote    @relation(fields: [quoteId], references: [id], onDelete: Cascade)
+  description String   @db.Text
+  quantity    Int
+  unitPrice   Decimal  @db.Decimal(10, 2)
+  subtotal    Decimal  @db.Decimal(10, 2)
+  createdAt   DateTime @default(now())
+
+  @@index([quoteId])
+}
+
+model Appointment {
+  id              String            @id @default(uuid())
+  businessId      String
+  business        Business          @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  contactId       String?
+  contact         Contact?          @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  conversationId  String?
+  conversation    Conversation?     @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  service         String?
+  serviceName     String?
+  customerName    String?
+  customerPhone   String?
+  customerEmail   String?
+  appointmentDate DateTime?
+  startTime       DateTime?
+  timeSlot        String?
+  endTime         DateTime?
+  status          AppointmentStatus @default(PENDING)
+  notes           String?           @db.Text
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  @@index([businessId])
+  @@index([contactId])
+  @@index([conversationId])
+  @@index([appointmentDate, status])
+}
+
+model Order {
+  id             String        @id @default(uuid())
+  businessId     String
+  business       Business      @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  contactId      String?
+  contact        Contact?      @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  conversationId String?
+  conversation   Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  customerName   String?
+  customerPhone  String?
+  items          OrderItem[]
+  totalAmount    Decimal       @db.Decimal(10, 2)
+  currency       String        @default("USD")
+  status         OrderStatus   @default(PENDING)
+  paymentStatus  OrderPaymentStatus @default(UNPAID)
+  deliveryAddress String?      @db.Text
+  notes          String?       @db.Text
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@index([businessId])
+  @@index([contactId])
+  @@index([conversationId])
+  @@index([status])
+}
+
+model OrderItem {
+  id          String   @id @default(uuid())
+  orderId     String
+  order       Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId   String?
+  product     Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  productName String
+  quantity    Int      @default(1)
+  unitPrice   Decimal  @db.Decimal(10, 2)
+  subtotal    Decimal  @db.Decimal(10, 2)
+
+  @@index([orderId])
+  @@index([productId])
+}
+
+model Lead {
+  id             String        @id @default(uuid())
+  businessId     String
+  business       Business      @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  contactId      String?
+  contact        Contact?      @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  conversationId String?
+  conversation   Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  name           String?
+  phone          String?
+  email          String?
+  company        String?
+  interest       String?
+  source         String?
+  score          Int?
+  notes          String?       @db.Text
+  customFields   Json?
+  status         LeadStatus    @default(NEW)
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@index([businessId])
+  @@index([status])
+  @@index([phone])
+}

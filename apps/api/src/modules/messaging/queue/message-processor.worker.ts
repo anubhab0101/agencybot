@@ -1,0 +1,840 @@
+import { Processor, WorkerHost } from '@nestjs/bullmq';
+import { Logger, Injectable, OnModuleInit } from '@nestjs/common';
+import { Job } from 'bullmq';
+import { PrismaService } from '../../prisma/prisma.service.js';
+import { InstagramApiClient } from '../instagram-api.client.js';
+import { MediaHandler } from '../media-handler.js';
+import { RealtimeGateway } from '../../realtime/realtime.gateway.js';
+import { NormalizedMessage } from '../message-normalizer.js';
+import { WhatsAppService } from '../../channels/whatsapp.service.js';
+import { SubscriptionStatus } from '../../../common/types';
+import { MessageStatus } from '../../../common/types';
+import {
+  NemotronClient,
+  RagEngine,
+  buildDynamicSystemPrompt,
+  ALL_TOOLS,
+  ToolExecutor,
+  ChatMessage,
+} from '@agencybot/ai-engine';
+
+export interface InboundMessageJobData {
+  message: NormalizedMessage;
+  conversationId: string;
+  channelId: string;
+  businessId: string;
+}
+
+@Processor('messaging-queue')
+export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
+  private readonly logger = new Logger(MessageProcessorWorker.name);
+  private readonly nemotron = new NemotronClient();
+  private readonly ragEngine = new RagEngine();
+  private readonly toolExecutor = new ToolExecutor();
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly instagramApi: InstagramApiClient,
+    private readonly mediaHandler: MediaHandler,
+    private readonly realtimeGateway: RealtimeGateway,
+    private readonly whatsAppService: WhatsAppService,
+  ) {
+    super();
+  }
+
+  onModuleInit() {
+    this.whatsAppService.setDirectMessageHandler((data) =>
+      this.processDirect(data),
+    );
+  }
+
+  /**
+   * Direct in-process fallback when BullMQ/Redis is unavailable.
+   */
+  async processDirect(data: InboundMessageJobData): Promise<any> {
+    return this.processInboundData(data, {
+      jobId: `direct-${data.message.externalId}`,
+      attemptsMade: 0,
+      maxAttempts: 1,
+    });
+  }
+
+  /**
+   * Main BullMQ consumer pipeline for inbound customer messages
+   */
+  async process(job: Job<InboundMessageJobData>): Promise<any> {
+    return this.processInboundData(job.data, {
+      jobId: String(job.id ?? job.data.message.externalId),
+      attemptsMade: job.attemptsMade,
+      maxAttempts: job.opts?.attempts || 3,
+    });
+  }
+
+  private async processInboundData(
+    data: InboundMessageJobData,
+    jobMeta: { jobId: string; attemptsMade: number; maxAttempts: number },
+  ): Promise<any> {
+    const { message, conversationId, channelId, businessId } = data;
+    this.logger.log(
+      `[Worker] Processing message job ${jobMeta.jobId} for conversation ${conversationId} (${message.channelType})`
+    );
+
+    // =========================================================================
+    // STEP 1: Check business automation toggle and human takeover status
+    // =========================================================================
+    const business = await this.prisma.business.findUnique({
+      where: { id: businessId },
+      include: {
+        subscriptions: { orderBy: { createdAt: 'desc' }, take: 1 },
+        profile: true,
+        agentConfig: true,
+      },
+    });
+
+    if (!business) {
+      this.logger.warn(`[Worker] Business ${businessId} not found. Aborting job.`);
+      return { skipped: true, reason: 'Business not found' };
+    }
+
+    if (!business.active || !business.isActive || !business.automationEnabled) {
+      this.logger.log(
+        `[Worker] Automation disabled for business "${business.name}" (${business.id}). Skipping AI response.`
+      );
+      return { skipped: true, reason: 'Automation disabled' };
+    }
+
+    const subscription = business.subscriptions[0];
+    const periodEnd = subscription?.currentPeriodEnd || subscription?.renewalDate;
+    if (
+      subscription &&
+      (subscription.status === SubscriptionStatus.CANCELLED ||
+        subscription.status === SubscriptionStatus.PAST_DUE ||
+        subscription.status === 'EXPIRED' ||
+        subscription.status === 'PAUSED' ||
+        (periodEnd && periodEnd < new Date()))
+    ) {
+      return { skipped: true, reason: 'Subscription inactive or past due' };
+    }
+
+    if (subscription?.maxConversationsPerMonth) {
+      const monthStart = new Date();
+      monthStart.setDate(1);
+      monthStart.setHours(0, 0, 0, 0);
+      const conversationsThisMonth = await this.prisma.conversation.count({
+        where: { businessId, createdAt: { gte: monthStart } },
+      });
+      if (conversationsThisMonth >= subscription.maxConversationsPerMonth) {
+        return { skipped: true, reason: 'Monthly conversation limit reached' };
+      }
+    }
+
+    const conversation = await this.prisma.conversation.findUnique({
+      where: { id: conversationId },
+      include: { contact: true },
+    });
+
+    if (!conversation || conversation.businessId !== businessId || conversation.channelId !== channelId) {
+      this.logger.warn(`[Worker] Conversation ${conversationId} does not match the queued tenant/channel.`);
+      return { skipped: true, reason: 'Conversation not found' };
+    }
+
+    if (conversation.humanTakeover || conversation.status === 'TAKEN_OVER') {
+      this.logger.log(
+        `[Worker] Conversation ${conversationId} is currently under HUMAN_TAKEOVER. Automated AI reply paused.`
+      );
+      return { skipped: true, reason: 'Human takeover active' };
+    }
+
+    // Process media and check if deferral message is required (for voice/video/doc)
+    const mediaResult = await this.mediaHandler.handleInboundMedia(
+      message,
+      conversationId
+    );
+
+    if (mediaResult.requiresDeferral && mediaResult.deferralMessage) {
+      this.logger.log(
+        `[Worker] Media type "${message.contentType}" requires deferral. Sending polite holding message.`
+      );
+      await this.sendOutboundResponse(
+        businessId,
+        conversationId,
+        channelId,
+        message,
+        mediaResult.deferralMessage
+      );
+      return { deferred: true };
+    }
+
+    const effectiveUserPrompt = mediaResult.processedText.trim();
+    if (!effectiveUserPrompt) {
+      this.logger.warn('[Worker] Effective user prompt is empty. Skipping AI generation.');
+      return { skipped: true, reason: 'Empty user prompt' };
+    }
+
+    // =========================================================================
+    // STEP 2: Load history, build dynamic prompt, retrieve RAG knowledge
+    // =========================================================================
+    
+    // 2a. Load recent conversation history (last 10 messages)
+    const recentMessages = await this.prisma.message.findMany({
+      where: { conversationId },
+      orderBy: { createdAt: 'desc' },
+      take: 10,
+    });
+    // Reverse to chronological order
+    recentMessages.reverse();
+
+    // 2b. Retrieve verified context via RAG Engine (only call embeddings if vectors exist;
+    // otherwise fall back directly to active KnowledgeEntry rows from TiDB).
+    let ragResult = {
+      chunks: [] as any[],
+      formattedContext: '',
+      query: effectiveUserPrompt,
+      totalFound: 0,
+    };
+    const embeddedChunkCount = await this.prisma.knowledgeChunk.count({
+      where: {
+        businessId,
+        embedding: { not: null },
+        entry: { isActive: true },
+      },
+    });
+    if (embeddedChunkCount > 0) {
+      try {
+        ragResult = await this.ragEngine.retrieveContext(
+          businessId,
+          effectiveUserPrompt,
+          5,
+          this.prisma
+        );
+        this.logger.log(
+          `[Worker] RAG retrieved ${ragResult.chunks.length} knowledge chunks for query.`
+        );
+      } catch (ragError: any) {
+        this.logger.warn(
+          `[Worker] RAG retrieval failed for business ${businessId}; falling back to direct KB entries (${ragError?.status ? `HTTP ${ragError.status}` : ragError?.code || ragError?.message}).`
+        );
+      }
+    }
+
+    if (!ragResult.formattedContext) {
+      const directContext = await this.loadDirectKnowledgeContext(
+        businessId,
+        effectiveUserPrompt,
+      );
+      if (directContext.formattedContext) {
+        ragResult = {
+          chunks: directContext.chunks,
+          formattedContext: directContext.formattedContext,
+          query: effectiveUserPrompt,
+          totalFound: directContext.chunks.length,
+        };
+        this.logger.log(
+          `[Worker] Loaded ${directContext.chunks.length} active KB entries directly from TiDB for business ${businessId}.`
+        );
+      }
+    }
+
+    // 2c. Build Dynamic Business System Prompt
+    const businessSettings = (business.settings as Record<string, any>) || {};
+    const profile = business.profile;
+    const profileContact = (profile?.contactInfo as Record<string, any>) || {};
+    const rawHours = profile?.operatingHours || businessSettings.operatingHours;
+    let operatingHours: any = null;
+    if (rawHours && typeof rawHours === 'object') {
+      const hours = rawHours as Record<string, any>;
+      if (Array.isArray(hours.schedule)) {
+        operatingHours = hours;
+      } else {
+        const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+        const schedule = dayNames.map((dayName, index) => {
+          const value = hours[dayName.toLowerCase()] || hours[dayName] || hours[index];
+          if (!value || typeof value !== 'object') return { day: index, isOpen: false, slots: [] };
+          const slots = Array.isArray(value.slots)
+            ? value.slots
+            : value.open && value.close
+              ? [{ open: value.open, close: value.close }]
+              : [];
+          return {
+            day: index,
+            isOpen: typeof value.isOpen === 'boolean' ? value.isOpen : !value.closed,
+            slots,
+          };
+        });
+        operatingHours = { timezone: hours.timezone || business.timezone, schedule };
+      }
+    }
+    const rawPolicies = profile?.policies || businessSettings.policies || [];
+    const policies = Array.isArray(rawPolicies)
+      ? rawPolicies
+      : rawPolicies && typeof rawPolicies === 'object'
+        ? Object.entries(rawPolicies).map(([title, content]) => ({ title, content: String(content) }))
+        : [];
+    const configuredToolNames = Array.isArray(business.agentConfig?.toolsEnabled)
+      ? new Set(
+          business.agentConfig.toolsEnabled
+            .filter((toolName: unknown): toolName is string => typeof toolName === 'string')
+            .map((toolName: string) => toolName.trim()),
+        )
+      : null;
+    const toolSettingByName: Record<string, string> = {
+      appointment_booking: 'appointmentBooking',
+      check_availability: 'appointmentBooking',
+      order_placement: 'orders',
+      product_lookup: 'productLookup',
+      price_quote: 'quotes',
+      lead_capture: 'leadCapture',
+    };
+    const configuredToolAliases: Record<string, string[]> = {
+      appointment_booking: ['appointment_booking', 'book_appointment'],
+      check_availability: ['check_availability', 'appointment_booking', 'book_appointment'],
+      order_placement: ['order_placement'],
+      product_lookup: ['product_lookup'],
+      price_quote: ['price_quote', 'get_service_quote'],
+      lead_capture: ['lead_capture', 'capture_lead'],
+      human_handoff: ['human_handoff'],
+    };
+    const enabledTools = business.agentConfig?.enableFunctionCalling === false
+      ? []
+      : ALL_TOOLS.filter((tool) => {
+          const name = tool.function.name;
+          if (name === 'human_handoff') return true;
+
+          const settingsKey = toolSettingByName[name];
+          const businessToggle = settingsKey ? businessSettings.tools?.[settingsKey] : undefined;
+          if (typeof businessToggle === 'boolean') return businessToggle;
+
+          if (!configuredToolNames) return true;
+          return (configuredToolAliases[name] || [name]).some((alias) => configuredToolNames.has(alias));
+        });
+    const enabledToolNames = new Set(enabledTools.map((tool) => tool.function.name));
+
+    const hasPriorAiReply = recentMessages.some(
+      (msg) => msg.senderType === 'BOT' || msg.senderType === 'AI',
+    );
+
+    const systemPrompt = buildDynamicSystemPrompt(
+      {
+        id: business.id,
+        name: business.name,
+        industry: business.industry,
+        description: business.description,
+        timezone: business.timezone,
+        settings: businessSettings,
+        phone: profileContact.phone || businessSettings.phone,
+        email: profileContact.email || businessSettings.email,
+        website: profile?.website || businessSettings.website,
+        operatingHours,
+        policies,
+      },
+      {
+        toneOfVoice: businessSettings.toneOfVoice || businessSettings.tone || profile?.tone || 'FRIENDLY',
+        defaultLanguage: profile?.defaultLanguage || 'en',
+        supportedLanguages: Array.isArray(profile?.supportedLanguages)
+          ? profile.supportedLanguages.filter((language: unknown): language is string => typeof language === 'string')
+          : undefined,
+        fallbackMessage: profile?.fallbackMessage || undefined,
+        customInstructions:
+          businessSettings.customInstructions || profile?.aiInstructions || business.agentConfig?.systemPrompt || '',
+      },
+      enabledTools,
+      {
+        retrievedContext: ragResult.formattedContext,
+        customerName: conversation.contact?.name || message.senderName || 'Valued Customer',
+        customerPhone: conversation.contact?.phone || message.senderExternalId,
+        channelType: message.channelType,
+        currentDateTime: new Date(),
+        isFirstReply: !hasPriorAiReply,
+      }
+    );
+
+    // 2d. Prepare Chat Messages array for Nemotron
+    const chatMessages: ChatMessage[] = [
+      { role: 'system', content: systemPrompt },
+    ];
+
+    // Append historical turns
+    for (const msg of recentMessages) {
+      if (msg.senderType === 'BOT' || msg.senderType === 'AI') {
+        chatMessages.push({ role: 'assistant', content: msg.content || msg.textContent || '' });
+      } else if (
+        msg.senderType === 'USER' ||
+        msg.senderType === 'CONTACT' ||
+        msg.senderType === 'CUSTOMER' ||
+        msg.senderType === 'HUMAN_AGENT'
+      ) {
+        chatMessages.push({ role: 'user', content: msg.content || msg.textContent || '' });
+      }
+    }
+
+    // Ensure current prompt is appended
+    const lastMsg = chatMessages[chatMessages.length - 1];
+    if (!lastMsg || lastMsg.role !== 'user' || lastMsg.content !== effectiveUserPrompt) {
+      chatMessages.push({ role: 'user', content: effectiveUserPrompt });
+    }
+
+    // =========================================================================
+    // STEP 3: Call Nemotron with tools & handle tool calling loop
+    // =========================================================================
+    let finalReplyText = '';
+
+    try {
+      if (message.channelType === 'WHATSAPP') {
+        void this.whatsAppService.sendPresence(
+          businessId,
+          message.senderExternalId,
+          'composing',
+        );
+      }
+
+      let aiResponse = await this.nemotron.generateTextResponse({
+        messages: chatMessages,
+        tools: enabledTools,
+        temperature: 0.35,
+        maxTokens: 450,
+      });
+
+      // Execute function calls returned by Nemotron; custom tool payloads are not supported.
+      const functionToolCalls = (aiResponse.toolCalls || []).filter(
+        (toolCall): toolCall is Extract<typeof toolCall, { type: 'function' }> => toolCall.type === 'function',
+      );
+      if (functionToolCalls.length > 0) {
+        this.logger.log(
+          `[Worker] Nemotron requested ${functionToolCalls.length} tool calls: ${functionToolCalls
+            .map((toolCall) => toolCall.function.name)
+            .join(', ')}`
+        );
+
+        // Append assistant's tool-call message
+        chatMessages.push(aiResponse.rawMessage as ChatMessage);
+
+        let handoffTriggered = false;
+
+        for (const toolCall of functionToolCalls) {
+          if (!enabledToolNames.has(toolCall.function.name)) {
+            chatMessages.push({
+              role: 'tool',
+              tool_call_id: toolCall.id,
+              content: JSON.stringify({
+                success: false,
+                message: 'This action is disabled in the business configuration. No action was taken.',
+              }),
+            });
+            continue;
+          }
+
+          let parsedArgs: Record<string, any>;
+          try {
+            const parsed = JSON.parse(toolCall.function.arguments);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              throw new Error('Tool arguments must be a JSON object');
+            }
+            parsedArgs = parsed;
+          } catch (parseErr) {
+            this.logger.error(
+              `Failed to parse arguments for tool ${toolCall.function.name}:`,
+              parseErr
+            );
+            chatMessages.push({
+              role: 'tool',
+              tool_call_id: toolCall.id,
+              content: JSON.stringify({ success: false, message: 'Tool arguments were invalid JSON; no action was taken.' }),
+            });
+            continue;
+          }
+
+          const executionResult = await this.toolExecutor.execute(
+            toolCall.function.name,
+            parsedArgs,
+            {
+              businessId,
+              conversationId,
+              contactId: conversation.contactId,
+              db: this.prisma,
+              realtimeEmitter: (event, payload) => {
+                if (event === 'conversation:handoff') {
+                  this.realtimeGateway.emitHumanTakeoverAlert(businessId, payload);
+                }
+              },
+            }
+          );
+
+          if (executionResult.handoffTriggered) {
+            handoffTriggered = true;
+          }
+
+          if (toolCall.function.name === 'appointment_booking' && executionResult.success) {
+            void this.notifyBusinessOfAppointment({
+              businessId,
+              businessName: business.name,
+              savedPhone: String(profileContact.phone || businessSettings.phone || ''),
+              args: parsedArgs,
+              customerFallbackPhone: conversation.contact?.phone || message.senderExternalId,
+              customerFallbackName: conversation.contact?.name || message.senderName || 'Customer',
+              resultData: executionResult.data,
+            });
+          }
+
+          // Append tool execution response
+          chatMessages.push({
+            role: 'tool',
+            tool_call_id: toolCall.id,
+            content: JSON.stringify(executionResult),
+          });
+        }
+
+        // Re-invoke Nemotron with toolChoice: 'none' so it always produces a final customer reply.
+        aiResponse = await this.nemotron.generateTextResponse({
+          messages: chatMessages,
+          tools: enabledTools,
+          toolChoice: 'none',
+          temperature: 0.25,
+          maxTokens: 450,
+        });
+
+        if (handoffTriggered) {
+          this.logger.log(
+            `[Worker] Human handoff completed for conversation ${conversationId}.`
+          );
+        }
+      }
+
+      finalReplyText = this.humanizeReplyText(aiResponse.content || '');
+
+      if (!finalReplyText) {
+        const retryResponse = await this.nemotron.generateTextResponse({
+          messages: [
+            ...chatMessages,
+            {
+              role: 'user',
+              content:
+                'Send one short, warm, plain-text WhatsApp reply to the customer strictly based on the business details above. Do not use any markdown or asterisks.',
+            },
+          ],
+          toolChoice: 'none',
+          temperature: 0.25,
+          maxTokens: 300,
+        });
+        finalReplyText = this.humanizeReplyText(retryResponse.content || '');
+      }
+    } catch (aiError: any) {
+      const safeAiError = aiError?.status
+        ? `HTTP ${aiError.status}`
+        : String(aiError?.code || 'AI provider error');
+      this.logger.error(
+        `[Worker] AI generation failed for conversation ${conversationId} (${safeAiError})`,
+      );
+
+      // Check if this error is retryable and we haven't reached max BullMQ attempts
+      const maxAttempts = jobMeta.maxAttempts;
+      const isLastAttempt = jobMeta.attemptsMade >= maxAttempts - 1;
+      const isQuotaOrAuthError =
+        aiError?.status === 401 ||
+        aiError?.status === 403 ||
+        aiError?.status === 402 ||
+        (aiError?.status === 429 && isLastAttempt) ||
+        aiError?.code === 'configuration_error';
+
+      if (!isLastAttempt && !isQuotaOrAuthError) {
+        // Allow BullMQ to retry with backoff for transient issues
+        this.logger.warn(
+          `[Worker] Retrying message job ${jobMeta.jobId} (attempt ${jobMeta.attemptsMade + 1}/${maxAttempts}) after error.`
+        );
+        throw aiError;
+      }
+
+      // GRACEFUL FALLBACK: On quota exhaustion, auth failure, or final retry exhaustion,
+      // never leave customer hanging. Deliver business fallback message & trigger human handoff.
+      const fallbackText =
+        businessSettings.fallbackMessage ||
+        profile?.fallbackMessage ||
+        'Thank you for reaching out! We are currently experiencing higher inquiry volume. Our team has received your message and an agent will reply directly to you shortly.';
+
+      this.logger.warn(
+        `[Worker] Triggering graceful fallback and human handoff for conversation ${conversationId}`
+      );
+
+      // 1. Mark conversation as TAKEN_OVER
+      const takeoverUpdate = await this.prisma.conversation.updateMany({
+        where: { id: conversationId, businessId },
+        data: {
+          humanTakeover: true,
+          status: 'TAKEN_OVER',
+          metadata: {
+            ...((conversation.metadata as Record<string, unknown>) || {}),
+            fallbackTriggered: true,
+            fallbackReason: safeAiError,
+            fallbackAt: new Date().toISOString(),
+          } as any,
+        },
+      });
+      if (takeoverUpdate.count !== 1) return { skipped: true, reason: 'Conversation tenant changed or was removed' };
+
+      // 2. Alert admin dashboard
+      this.realtimeGateway.emitHumanTakeoverAlert(businessId, {
+        conversationId,
+        urgency: 'HIGH',
+        reason: `AI service constrained (${safeAiError})`,
+        message: 'AI service unavailable. An automated fallback reply was sent. Please take over this chat.',
+      });
+
+      // 3. Send fallback message to customer
+      await this.sendOutboundResponse(
+        businessId,
+        conversationId,
+        channelId,
+        message,
+        fallbackText
+      );
+
+      return {
+        fallbackTriggered: true,
+        conversationId,
+      };
+    }
+    if (!finalReplyText) {
+      this.logger.warn('[Worker] Nemotron returned empty content after processing.');
+      return { skipped: true, reason: 'Empty LLM response' };
+    }
+
+    // =========================================================================
+    // STEP 4, 5, 6: Save DB record, Dispatch outbound message, Emit socket event
+    // =========================================================================
+    const latestConversation = await this.prisma.conversation.findFirst({
+      where: { id: conversationId, businessId, channelId },
+      select: { humanTakeover: true, status: true },
+    });
+    if (!latestConversation || latestConversation.humanTakeover || latestConversation.status === 'TAKEN_OVER') {
+      return { skipped: true, reason: 'Human takeover activated while AI was processing' };
+    }
+
+    await this.sendOutboundResponse(
+      businessId,
+      conversationId,
+      channelId,
+      message,
+      finalReplyText
+    );
+
+    return {
+      success: true,
+      conversationId,
+      outboundLength: finalReplyText.length,
+    };
+  }
+
+  private humanizeReplyText(raw: string): string {
+    return raw
+      .replace(/\*\*/g, '')
+      .replace(/\*/g, '')
+      .replace(/^#{1,6}\s+/gm, '')
+      .replace(/^\s*[-•]\s+/gm, '')
+      .replace(/`/g, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  private async notifyBusinessOfAppointment(params: {
+    businessId: string;
+    businessName: string;
+    savedPhone: string;
+    args: Record<string, any>;
+    customerFallbackPhone: string;
+    customerFallbackName: string;
+    resultData?: unknown;
+  }) {
+    try {
+      const rawDigits = params.savedPhone.replace(/\D/g, '');
+      if (!rawDigits) {
+        this.logger.warn(
+          `No saved business phone for ${params.businessName}; skipping appointment WhatsApp notification.`,
+        );
+        return;
+      }
+
+      let targetDigits = rawDigits;
+      if (targetDigits.length === 10) {
+        const pairedDigits = this.whatsAppService.getPairedPhoneDigits(params.businessId);
+        const prefix =
+          pairedDigits && pairedDigits.length > 10
+            ? pairedDigits.slice(0, pairedDigits.length - 10)
+            : '91';
+        targetDigits = `${prefix}${targetDigits}`;
+      }
+
+      const data = (params.resultData || {}) as Record<string, any>;
+      const customerName = params.args.customerName || params.customerFallbackName;
+      const customerPhone = params.args.customerPhone || params.customerFallbackPhone;
+      const service = params.args.serviceName || params.args.service || 'Consultation';
+      const when = params.args.startTime || 'To be confirmed';
+      const notes = params.args.notes ? `\nNotes: ${params.args.notes}` : '';
+      const apptId = data.appointmentId || data.id || '';
+
+      const alertText = [
+        `New Appointment Booked - ${params.businessName}`,
+        `Customer: ${customerName}`,
+        `Phone: ${customerPhone}`,
+        `Service: ${service}`,
+        `Time: ${when}`,
+        apptId ? `Ref: ${apptId}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n') + notes;
+
+      await this.whatsAppService.sendText(params.businessId, targetDigits, alertText);
+      this.logger.log(
+        `Sent appointment booking notification to business number ${targetDigits} (${params.businessName})`,
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `Could not notify business phone about appointment (${err?.message})`,
+      );
+    }
+  }
+
+  /**
+   * Direct keyword-scored fallback over active KnowledgeEntry rows when vector embeddings
+   * are unavailable or not yet indexed.
+   */
+  private async loadDirectKnowledgeContext(businessId: string, query: string) {
+    const entries = await this.prisma.knowledgeEntry.findMany({
+      where: { businessId, isActive: true },
+      orderBy: { updatedAt: 'desc' },
+      take: 25,
+      select: { id: true, title: true, content: true, type: true },
+    });
+    if (!entries.length) {
+      return { chunks: [] as any[], formattedContext: '' };
+    }
+
+    const queryTokens = query
+      .toLowerCase()
+      .split(/[^a-z0-9]+/i)
+      .filter((token) => token.length >= 3);
+
+    const scored = entries
+      .map((entry) => {
+        const haystack = `${entry.title} ${entry.content}`.toLowerCase();
+        const score = queryTokens.reduce(
+          (sum, token) => sum + (haystack.includes(token) ? 1 : 0),
+          0,
+        );
+        return { entry, score };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 8)
+      .map(({ entry }) => entry);
+
+    const formattedContext = scored
+      .map(
+        (entry, index) =>
+          `[Source ${index + 1}: ${entry.title}${entry.type ? ` (${entry.type})` : ''}]\n${entry.content.trim().slice(0, 2500)}`,
+      )
+      .join('\n\n');
+
+    return { chunks: scored, formattedContext };
+  }
+
+  /**
+   * Helper to persist outbound AI message, send to channel provider, and broadcast via Socket.IO
+   */
+  private async sendOutboundResponse(
+    businessId: string,
+    conversationId: string,
+    channelId: string,
+    inboundMsg: NormalizedMessage,
+    responseText: string
+  ) {
+    const outboundKey = `agencybot:${inboundMsg.externalId}`;
+    const existing = await this.prisma.message.findFirst({
+      where: { businessId, externalMessageId: outboundKey },
+    });
+    if (existing?.status === 'SENT' || existing?.status === 'DELIVERED') {
+      return existing;
+    }
+
+    const savedMessage = existing || await this.prisma.message.create({
+      data: {
+        businessId,
+        conversationId,
+        externalMessageId: outboundKey,
+        senderType: 'BOT',
+        content: responseText,
+        direction: 'OUTBOUND',
+        status: 'PENDING',
+        metadata: {
+          channelType: inboundMsg.channelType,
+          model: this.nemotron.textModel,
+          createdAt: new Date().toISOString(),
+        },
+      },
+    });
+
+    // 2. Step 5: Send via Evolution API or Instagram Graph API
+    try {
+      const channel = await this.prisma.channel.findUnique({
+        where: { id: channelId },
+      });
+
+      if (!channel || channel.status !== 'CONNECTED') {
+        throw new Error('Messaging channel is unavailable');
+      }
+
+      if (inboundMsg.channelType === 'WHATSAPP') {
+        const instanceName =
+          (channel.credentials as any)?.instanceName ||
+          channel.instanceName ||
+          channel.name;
+        if (!instanceName) throw new Error('WhatsApp instance is not configured');
+        await this.whatsAppService.sendText(
+          channel.businessId,
+          inboundMsg.senderExternalId,
+          responseText,
+        );
+        void this.whatsAppService.sendPresence(
+          channel.businessId,
+          inboundMsg.senderExternalId,
+          'paused',
+        );
+      } else if (inboundMsg.channelType === 'INSTAGRAM') {
+        const accessToken = (channel.credentials as any)?.accessToken;
+        const result = await this.instagramApi.sendText(
+          inboundMsg.senderExternalId,
+          responseText,
+          accessToken
+        );
+        if (!result) throw new Error('Instagram provider did not accept the message');
+      }
+    } catch (sendError) {
+      await this.prisma.message.update({
+        where: { id: savedMessage.id },
+        data: { status: MessageStatus.FAILED },
+      });
+      this.logger.error(
+        `Failed to deliver outbound message for conversation ${conversationId}; BullMQ will retry.`,
+
+      );
+      throw sendError;
+    }
+
+    const deliveredMessage = await this.prisma.message.update({
+      where: { id: savedMessage.id },
+      data: { status: MessageStatus.SENT },
+    });
+    const currentConversation = await this.prisma.conversation.findFirst({
+      where: { id: conversationId, businessId },
+      select: { metadata: true },
+    });
+    await this.prisma.conversation.updateMany({
+      where: { id: conversationId, businessId },
+      data: {
+        lastMessageAt: new Date(),
+        metadata: {
+          ...((currentConversation?.metadata as Record<string, unknown>) || {}),
+          lastOutboundPreview: responseText.slice(0, 80),
+        } as any,
+      },
+    });
+    this.realtimeGateway.emitNewMessage(businessId, conversationId, deliveredMessage);
+  }
+}

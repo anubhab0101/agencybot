@@ -1,0 +1,66 @@
+# ==============================================================================
+# Production Dockerfile for AgencyBot API (NestJS 11 Monorepo Service)
+# ==============================================================================
+FROM node:20-alpine AS base
+ENV PNPM_HOME="/pnpm"
+ENV PATH="$PNPM_HOME:$PATH"
+RUN corepack enable && corepack prepare pnpm@9.12.0 --activate
+RUN apk add --no-cache libc6-compat
+
+# ------------------------------------------------------------------------------
+# Dependencies & Build stage
+# ------------------------------------------------------------------------------
+FROM base AS builder
+WORKDIR /app
+
+# Copy monorepo manifests
+COPY pnpm-lock.yaml pnpm-workspace.yaml package.json turbo.json tsconfig.base.json ./
+COPY apps/api/package.json ./apps/api/
+COPY apps/web/package.json ./apps/web/
+COPY packages/shared/package.json ./packages/shared/
+COPY packages/database/package.json ./packages/database/
+COPY packages/ai-engine/package.json ./packages/ai-engine/
+
+# Install all dependencies
+RUN pnpm install --frozen-lockfile
+
+# Copy source trees
+COPY packages/ ./packages/
+COPY apps/api/ ./apps/api/
+
+# Generate Prisma Client
+RUN pnpm prisma:generate
+
+# Build packages and API
+RUN pnpm --filter @agencybot/shared build
+RUN pnpm --filter @agencybot/database build
+RUN pnpm --filter @agencybot/ai-engine build
+RUN pnpm --filter @agencybot/api build
+
+# ------------------------------------------------------------------------------
+# Production Runner
+# ------------------------------------------------------------------------------
+FROM base AS runner
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV PORT=3001
+
+RUN addgroup --system --gid 1001 nodejs
+RUN adduser --system --uid 1001 nestjs
+
+# Copy installed node_modules, generated clients, and built dist
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/package.json ./package.json
+COPY --from=builder /app/pnpm-workspace.yaml ./pnpm-workspace.yaml
+COPY --from=builder /app/packages ./packages
+COPY --from=builder /app/apps/api ./apps/api
+
+USER nestjs
+
+EXPOSE 3001
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget --no-verbose --tries=1 --spider http://127.0.0.1:3001/health || exit 1
+
+CMD ["node", "apps/api/dist/apps/api/src/main"]
