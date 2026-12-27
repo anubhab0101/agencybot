@@ -1,7 +1,7 @@
 export type ChannelType = 'WHATSAPP' | 'INSTAGRAM';
 export type ConversationStatus = 'AI_ACTIVE' | 'HUMAN_TAKEOVER' | 'RESOLVED';
 export type SenderType = 'CUSTOMER' | 'AI' | 'AGENT';
-export type BusinessTone = 'FORMAL' | 'FRIENDLY' | 'CASUAL' | 'EMPATHETIC';
+export type BusinessTone = 'FORMAL' | 'FRIENDLY' | 'CASUAL' | 'EMPATHETIC' | 'HUMAN';
 export type KnowledgeCategory = 'FAQ' | 'SERVICES' | 'PRODUCTS' | 'POLICIES';
 export type EmbeddingStatus = 'PENDING' | 'INDEXING' | 'EMBEDDED' | 'FAILED';
 export type PlanTier = 'FREE' | 'STARTER' | 'GROWTH' | 'PRO' | 'ENTERPRISE';

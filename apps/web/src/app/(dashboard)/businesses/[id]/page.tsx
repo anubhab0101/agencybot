@@ -616,13 +616,14 @@ function BusinessDetailContent() {
                   <Select
                     value={tone}
                     onChange={(e) =>
-                      setTone(e.target.value as 'FORMAL' | 'FRIENDLY' | 'CASUAL' | 'EMPATHETIC')
+                      setTone(e.target.value as BusinessTone)
                     }
                   >
-                    <option value="FRIENDLY">Friendly & Welcoming (Best for Spas, Salons, Hospitality)</option>
-                    <option value="EMPATHETIC">Empathetic & Supportive (Best for Healthcare, Dental, Counseling)</option>
-                    <option value="FORMAL">Formal & Executive (Best for Real Estate, Legal, Finance)</option>
-                    <option value="CASUAL">Casual & Modern (Best for Auto Tuning, Fitness, Streetwear)</option>
+                    <option value="HUMAN">Human Response (Natural, detailed &amp; casual/bhai-lang friendly)</option>
+                    <option value="FRIENDLY">Friendly &amp; Welcoming (Best for Spas, Salons, Hospitality)</option>
+                    <option value="EMPATHETIC">Empathetic &amp; Supportive (Best for Healthcare, Dental, Counseling)</option>
+                    <option value="FORMAL">Formal &amp; Executive (Best for Real Estate, Legal, Finance)</option>
+                    <option value="CASUAL">Casual &amp; Modern (Best for Auto Tuning, Fitness, Streetwear)</option>
                   </Select>
                 </div>
 

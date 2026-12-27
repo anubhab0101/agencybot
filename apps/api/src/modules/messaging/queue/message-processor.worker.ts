@@ -416,8 +416,13 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       let aiResponse = await this.nemotron.generateTextResponse({
         messages: chatMessages,
         tools: enabledTools,
-        temperature: 0.35,
-        maxTokens: 450,
+        temperature: 0.4,
+        maxTokens:
+          String(
+            businessSettings.toneOfVoice || businessSettings.tone || profile?.tone || '',
+          ).toUpperCase() === 'HUMAN'
+            ? 700
+            : 450,
       });
 
       // Execute function calls returned by Nemotron; custom tool payloads are not supported.
