@@ -487,6 +487,15 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
 
           if (executionResult.handoffTriggered) {
             handoffTriggered = true;
+            void this.notifyBusinessOfHumanHandoff({
+              businessId,
+              businessName: business.name,
+              savedPhone: String(profileContact.phone || businessSettings.phone || ''),
+              customerName: conversation.contact?.name || message.senderName || 'Customer',
+              customerPhone: conversation.contact?.phone || message.senderExternalId,
+              reason: String(parsedArgs.reason || 'Customer requested human assistance'),
+              latestMessage: effectiveUserPrompt,
+            });
           }
 
           if (toolCall.function.name === 'appointment_booking' && executionResult.success) {
@@ -660,6 +669,61 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       .trim();
   }
 
+  private resolveBusinessWhatsAppDigits(businessId: string, savedPhone: string): string | null {
+    const rawDigits = savedPhone.replace(/\D/g, '');
+    if (!rawDigits) return null;
+    if (rawDigits.length === 10) {
+      const pairedDigits = this.whatsAppService.getPairedPhoneDigits(businessId);
+      const prefix =
+        pairedDigits && pairedDigits.length > 10
+          ? pairedDigits.slice(0, pairedDigits.length - 10)
+          : '91';
+      return `${prefix}${rawDigits}`;
+    }
+    return rawDigits;
+  }
+
+  private async notifyBusinessOfHumanHandoff(params: {
+    businessId: string;
+    businessName: string;
+    savedPhone: string;
+    customerName: string;
+    customerPhone: string;
+    reason: string;
+    latestMessage: string;
+  }) {
+    try {
+      const targetDigits = this.resolveBusinessWhatsAppDigits(
+        params.businessId,
+        params.savedPhone,
+      );
+      if (!targetDigits) {
+        this.logger.warn(
+          `No saved business phone for ${params.businessName}; skipping human handoff WhatsApp alert.`,
+        );
+        return;
+      }
+
+      const alertText = [
+        `Human Takeover Needed - ${params.businessName}`,
+        `Customer: ${params.customerName}`,
+        `Phone: ${params.customerPhone}`,
+        `Reason: ${params.reason}`,
+        `Last msg: ${params.latestMessage.slice(0, 300)}`,
+        `Please reply directly to this customer.`,
+      ].join('\n');
+
+      await this.whatsAppService.sendText(params.businessId, targetDigits, alertText);
+      this.logger.log(
+        `Sent human handoff WhatsApp alert to business number ${targetDigits} (${params.businessName})`,
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `Could not notify business phone about human handoff (${err?.message})`,
+      );
+    }
+  }
+
   private async notifyBusinessOfAppointment(params: {
     businessId: string;
     businessName: string;
@@ -670,22 +734,15 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
     resultData?: unknown;
   }) {
     try {
-      const rawDigits = params.savedPhone.replace(/\D/g, '');
-      if (!rawDigits) {
+      const targetDigits = this.resolveBusinessWhatsAppDigits(
+        params.businessId,
+        params.savedPhone,
+      );
+      if (!targetDigits) {
         this.logger.warn(
           `No saved business phone for ${params.businessName}; skipping appointment WhatsApp notification.`,
         );
         return;
-      }
-
-      let targetDigits = rawDigits;
-      if (targetDigits.length === 10) {
-        const pairedDigits = this.whatsAppService.getPairedPhoneDigits(params.businessId);
-        const prefix =
-          pairedDigits && pairedDigits.length > 10
-            ? pairedDigits.slice(0, pairedDigits.length - 10)
-            : '91';
-        targetDigits = `${prefix}${targetDigits}`;
       }
 
       const data = (params.resultData || {}) as Record<string, any>;
