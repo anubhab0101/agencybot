@@ -1,0 +1,24 @@
+name: Keep Render API Awake
+
+on:
+  schedule:
+    # GitHub Actions minimum schedule interval is 5 minutes (well under Render's 15-min sleep)
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping-health:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping API health endpoint
+        env:
+          API_HEALTH_URL: ${{ vars.API_HEALTH_URL || secrets.API_HEALTH_URL }}
+        run: |
+          if [ -z "$API_HEALTH_URL" ]; then
+            echo "Set API_HEALTH_URL in GitHub Repo Settings -> Secrets and variables -> Actions"
+            exit 1
+          fi
+          echo "Pinging $API_HEALTH_URL"
+          curl -fsS --max-time 25 "$API_HEALTH_URL"
+          echo ""
+          echo "Ping successful!"
