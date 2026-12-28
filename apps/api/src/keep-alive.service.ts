@@ -19,8 +19,12 @@ export class KeepAliveService implements OnModuleInit, OnModuleDestroy {
   constructor(private readonly configService: ConfigService) {}
 
   onModuleInit() {
+    const enabledRaw = this.configService.get<string>('KEEP_ALIVE_ENABLED');
+    const isOnRender = Boolean(this.configService.get<string>('RENDER_EXTERNAL_URL'));
     const enabled =
-      this.configService.get<string>('KEEP_ALIVE_ENABLED', 'false').toLowerCase() === 'true';
+      enabledRaw !== undefined
+        ? enabledRaw.toLowerCase() === 'true'
+        : isOnRender;
     const targetUrl = (
       this.configService.get<string>('KEEP_ALIVE_URL') ||
       this.buildDefaultHealthUrl()
@@ -45,6 +49,9 @@ export class KeepAliveService implements OnModuleInit, OnModuleDestroy {
     }
 
     this.logger.log(`Keep-alive active: pinging ${targetUrl} every ${intervalMs}ms`);
+    setTimeout(() => {
+      void this.ping(targetUrl);
+    }, 5_000).unref?.();
     this.timer = setInterval(() => {
       void this.ping(targetUrl);
     }, intervalMs);
@@ -79,6 +86,8 @@ export class KeepAliveService implements OnModuleInit, OnModuleDestroy {
       });
       if (!response.ok) {
         this.logger.warn(`Keep-alive ping returned HTTP ${response.status} for ${url}`);
+      } else {
+        this.logger.log(`Keep-alive ping OK (${response.status}) -> ${url}`);
       }
     } catch (error: any) {
       this.logger.warn(`Keep-alive ping failed for ${url}: ${error?.message || error}`);
