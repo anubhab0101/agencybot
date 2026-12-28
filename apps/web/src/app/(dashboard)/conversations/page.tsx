@@ -217,16 +217,16 @@ function ConversationsContent() {
 
   return (
     <ErrorBoundary fallbackTitle="Chat Console Error" fallbackMessage="Could not load the live chat interface. Please click retry.">
-      <div className="h-[calc(100vh-6.5rem)] flex flex-col rounded-2xl border border-slate-800 bg-slate-950/80 overflow-hidden shadow-2xl backdrop-blur-md">
+      <div className="h-[calc(100vh-7rem)] w-full min-w-0 flex flex-col rounded-2xl border border-slate-800 bg-slate-950/80 overflow-hidden shadow-2xl backdrop-blur-md">
         {conversationActionError && <Alert variant="destructive" title="Conversation update failed">{conversationActionError}</Alert>}
         {sendError && <Alert variant="destructive" title="Message not sent">{sendError}</Alert>}
         {/* 3-Pane WhatsApp/Instagram Style Interface */}
-        <div className="flex-1 flex overflow-hidden relative">
+        <div className="flex-1 min-w-0 min-h-0 flex overflow-hidden relative">
           {/* ============================================================== */}
           {/* LEFT PANE: Conversation List, Search, Filters                 */}
           {/* ============================================================== */}
           <div
-            className={`w-full md:w-80 lg:w-96 border-r border-slate-800 flex flex-col bg-slate-950 shrink-0 ${
+            className={`w-full md:w-72 lg:w-80 min-w-0 border-r border-slate-800 flex flex-col bg-slate-950 shrink-0 ${
               mobileShowChat ? 'hidden md:flex' : 'flex'
             }`}
           >
@@ -408,7 +408,7 @@ function ConversationsContent() {
           {/* ============================================================== */}
           {activeConversation ? (
             <div
-              className={`flex-1 flex flex-col bg-slate-900/40 relative ${
+              className={`flex-1 min-w-0 min-h-0 flex flex-col bg-slate-900/40 relative ${
                 !mobileShowChat ? 'hidden md:flex' : 'flex'
               }`}
             >
@@ -456,7 +456,7 @@ function ConversationsContent() {
                     variant="ghost"
                     size="icon"
                     onClick={() => setShowContextSheet(!showContextSheet)}
-                    className="xl:hidden text-slate-400 hover:text-white hover:bg-slate-850"
+                    className="2xl:hidden text-slate-400 hover:text-white hover:bg-slate-850"
                     title="Toggle customer details & notes"
                   >
                     <Info className="w-4 h-4 text-slate-300" />
@@ -636,17 +636,19 @@ function ConversationsContent() {
                 </div>
 
                 {/* Message Input Form */}
-                <form onSubmit={handleSendMessage} className="flex items-center gap-2">
-                  <Input
-                    placeholder={
-                      activeConversation.status === 'HUMAN_TAKEOVER'
-                        ? 'Type human agent reply (will be delivered to customer)...'
-                        : 'Type to reply (sending will automatically take over this chat)...'
-                    }
-                    value={inputMessage}
-                    onChange={handleInputChange}
-                    className="h-10 text-xs sm:text-sm bg-slate-900"
-                  />
+                <form onSubmit={handleSendMessage} className="flex items-center gap-2 min-w-0">
+                  <div className="flex-1 min-w-0">
+                    <Input
+                      placeholder={
+                        activeConversation.status === 'HUMAN_TAKEOVER'
+                          ? 'Type human agent reply (will be delivered to customer)...'
+                          : 'Type to reply (sending will automatically take over this chat)...'
+                      }
+                      value={inputMessage}
+                      onChange={handleInputChange}
+                      className="h-10 w-full text-xs sm:text-sm bg-slate-900"
+                    />
+                  </div>
 
                   <Button
                     type="submit"
@@ -674,14 +676,14 @@ function ConversationsContent() {
           {/* RIGHT PANE: Customer Context, AI Lead Log, Appointments      */}
           {/* ============================================================== */}
           {activeConversation && (
-            <div className="w-72 lg:w-80 border-l border-slate-800 bg-slate-950 p-4 overflow-y-auto space-y-4 shrink-0 hidden xl:block">
+            <div className="w-64 2xl:w-72 border-l border-slate-800 bg-slate-950 p-4 overflow-y-auto space-y-4 shrink-0 hidden 2xl:block">
               {renderCustomerContextPanel()}
             </div>
           )}
 
           {/* Mobile / Tablet Slide-out Drawer for Context Panel */}
           {showContextSheet && activeConversation && (
-            <div className="fixed inset-0 z-40 flex xl:hidden">
+            <div className="fixed inset-0 z-40 flex 2xl:hidden">
               <div
                 className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm"
                 onClick={() => setShowContextSheet(false)}
