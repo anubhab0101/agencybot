@@ -66,6 +66,15 @@ function BusinessDetailContent() {
   const [saveSuccess, setSaveSuccess] = React.useState(false);
   const [saveError, setSaveError] = React.useState('');
   const [isSaving, setIsSaving] = React.useState(false);
+  const [isVerifyingAi, setIsVerifyingAi] = React.useState(false);
+  const [aiAuditError, setAiAuditError] = React.useState('');
+  const [aiAudit, setAiAudit] = React.useState<{
+    score: number;
+    summary: string;
+    missingCritical: string[];
+    suggestions: Array<{ area: string; recommendation: string; example?: string }>;
+    readyForLiveChat: boolean;
+  } | null>(null);
   const [businessStats, setBusinessStats] = React.useState<{
     totalConversations: number;
     openConversations: number;
@@ -232,6 +241,20 @@ function BusinessDetailContent() {
     }
   };
 
+  const handleVerifyWithAi = async () => {
+    if (isVerifyingAi) return;
+    setIsVerifyingAi(true);
+    setAiAuditError('');
+    try {
+      const result = await api.verifyBusinessDetails(business.id);
+      setAiAudit(result);
+    } catch (error) {
+      setAiAuditError(error instanceof Error ? error.message : 'Could not verify business details with AI.');
+    } finally {
+      setIsVerifyingAi(false);
+    }
+  };
+
   const handleHoursChange = (
     day: string,
     field: 'open' | 'close' | 'closed',
@@ -361,14 +384,72 @@ function BusinessDetailContent() {
             </span>
           )}
           {canEditBusiness && (
-            <Button onClick={() => void handleSaveAll()} variant="primary" disabled={isSaving} className="shadow-lg shadow-emerald-950/40">
-              <Save className="w-4 h-4 mr-2" /> {isSaving ? 'Saving…' : 'Save Configuration'}
-            </Button>
+            <>
+              <Button
+                onClick={() => void handleVerifyWithAi()}
+                variant="outline"
+                disabled={isVerifyingAi}
+              >
+                <Sparkles className="w-4 h-4 mr-2 text-emerald-400" />
+                {isVerifyingAi ? 'Verifying…' : 'Verify with AI'}
+              </Button>
+              <Button onClick={() => void handleSaveAll()} variant="primary" disabled={isSaving} className="shadow-lg shadow-emerald-950/40">
+                <Save className="w-4 h-4 mr-2" /> {isSaving ? 'Saving…' : 'Save Configuration'}
+              </Button>
+            </>
           )}
         </div>
       </div>
 
       {saveError && <Alert variant="destructive" title="Save failed">{saveError}</Alert>}
+      {aiAuditError && <Alert variant="destructive" title="AI verification failed">{aiAuditError}</Alert>}
+      {aiAudit && (
+        <Card className="border-emerald-500/30 bg-emerald-950/20">
+          <CardHeader className="pb-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <CardTitle className="text-base flex items-center gap-2 text-white">
+                <Sparkles className="w-4 h-4 text-emerald-400" />
+                AI Readiness Audit
+                <Badge variant={aiAudit.readyForLiveChat ? 'emerald' : 'warning'} size="sm">
+                  {aiAudit.score}/100 {aiAudit.readyForLiveChat ? 'Ready' : 'Needs Details'}
+                </Badge>
+              </CardTitle>
+              <Button variant="ghost" size="sm" onClick={() => setAiAudit(null)}>
+                Dismiss
+              </Button>
+            </div>
+            <CardDescription className="text-slate-300">{aiAudit.summary}</CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3 text-xs">
+            {aiAudit.missingCritical.length > 0 && (
+              <div>
+                <p className="font-semibold text-amber-300 mb-1">Missing critical details:</p>
+                <ul className="list-disc list-inside space-y-1 text-slate-200">
+                  {aiAudit.missingCritical.map((item, idx) => (
+                    <li key={idx}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {aiAudit.suggestions.length > 0 && (
+              <div>
+                <p className="font-semibold text-emerald-300 mb-1">Suggested improvements for better AI replies:</p>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {aiAudit.suggestions.map((s, idx) => (
+                    <div key={idx} className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 space-y-1">
+                      <span className="font-semibold text-white">{s.area}</span>
+                      <p className="text-slate-300">{s.recommendation}</p>
+                      {s.example && (
+                        <p className="text-[11px] text-emerald-300/90 italic">Example: {s.example}</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
       {channelActionError && <Alert variant="destructive" title="Channel action failed">{channelActionError}</Alert>}
       {statsError && <Alert variant="warning" title="Business statistics unavailable">{statsError}</Alert>}
       {!canEditBusiness && <Alert variant="info" title="Read-only business access">Your role can view this business but cannot change its settings or messaging channels.</Alert>}

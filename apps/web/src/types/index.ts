@@ -174,7 +174,7 @@ export interface Subscription {
   status: 'ACTIVE' | 'PAUSED' | 'PAST_DUE' | 'CANCELLED' | 'EXPIRED' | 'TRIAL';
   monthlyFee: number;
   currency: string;
-  billingCycle: 'MONTHLY' | 'YEARLY';
+  billingCycle: 'TRIAL' | 'MONTHLY' | 'QUARTERLY' | 'HALF_YEARLY' | 'YEARLY';
   nextRenewalDate: string;
   conversationsLimit: number;
   conversationsUsed: number | null;

@@ -140,7 +140,13 @@ export default function SubscriptionsPage() {
             status,
             monthlyFee: Number(raw.monthlyAmount || 0),
             currency: 'USD',
-            billingCycle: 'MONTHLY' as const,
+            billingCycle: (['TRIAL', 'MONTHLY', 'QUARTERLY', 'HALF_YEARLY', 'YEARLY'].includes(
+              String(raw.billingCycle || '').toUpperCase(),
+            )
+              ? String(raw.billingCycle).toUpperCase()
+              : raw.status === 'TRIAL'
+                ? 'TRIAL'
+                : 'MONTHLY') as Subscription['billingCycle'],
             nextRenewalDate: raw.renewalDate || raw.currentPeriodEnd || new Date().toISOString(),
             conversationsLimit: Number(raw.maxConversationsPerMonth || 0),
             conversationsUsed: raw.conversationsUsed === undefined ? null : Number(raw.conversationsUsed),
@@ -270,6 +276,42 @@ export default function SubscriptionsPage() {
       setActionError(error instanceof Error ? error.message : 'Could not update payment status.');
     } finally {
       setVerifyingPaymentId(null);
+    }
+  };
+
+  const handleCycleChange = async (
+    sub: Subscription,
+    billingCycle: Subscription['billingCycle'],
+  ) => {
+    setActionError('');
+    try {
+      await api.updateSubscriptionPlan(
+        {
+          billingCycle,
+          status: billingCycle === 'TRIAL' ? 'TRIAL' : 'ACTIVE',
+        },
+        sub.businessId,
+      );
+      await loadSubscriptions();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Could not update billing cycle.');
+    }
+  };
+
+  const handleToggleBlock = async (sub: Subscription) => {
+    const isCurrentlyBlocked = sub.status === 'PAUSED' || sub.status === 'CANCELLED';
+    setActionError('');
+    try {
+      await Promise.all([
+        api.updateSubscriptionPlan(
+          { status: isCurrentlyBlocked ? 'ACTIVE' : 'PAUSED' },
+          sub.businessId,
+        ),
+        api.setBusinessActive(sub.businessId, isCurrentlyBlocked),
+      ]);
+      await loadSubscriptions();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Could not update business block status.');
     }
   };
 
@@ -473,7 +515,8 @@ export default function SubscriptionsPage() {
                 <TableHeader>
                   <TableRow>
                     <TableHead>Client Business</TableHead>
-                    <TableHead>Subscription Plan</TableHead>
+                    <TableHead>Plan</TableHead>
+                    <TableHead>Billing Cycle</TableHead>
                     <TableHead>Monthly Fee</TableHead>
                     <TableHead>Status</TableHead>
                     <TableHead>Monthly Conversations</TableHead>
@@ -493,6 +536,34 @@ export default function SubscriptionsPage() {
                           {sub.businessName}
                         </TableCell>
                         <TableCell>{getPlanBadge(sub.plan)}</TableCell>
+                        <TableCell>
+                          {canVerifyPayments ? (
+                            <Select
+                              value={sub.billingCycle}
+                              onChange={(e) =>
+                                void handleCycleChange(
+                                  sub,
+                                  e.target.value as Subscription['billingCycle'],
+                                )
+                              }
+                              className="h-8 text-xs w-36"
+                            >
+                              <option value="TRIAL">1-Month Free Trial</option>
+                              <option value="MONTHLY">Monthly (30d)</option>
+                              <option value="QUARTERLY">Quarterly (3m)</option>
+                              <option value="HALF_YEARLY">6 Months (180d)</option>
+                              <option value="YEARLY">Yearly (365d)</option>
+                            </Select>
+                          ) : (
+                            <Badge variant="outline" size="sm">
+                              {sub.billingCycle === 'TRIAL'
+                                ? '1M Free Trial'
+                                : sub.billingCycle === 'HALF_YEARLY'
+                                  ? '6 Months'
+                                  : sub.billingCycle}
+                            </Badge>
+                          )}
+                        </TableCell>
                         <TableCell className="font-medium text-emerald-400">
                           {formatCurrency(sub.monthlyFee)} / mo
                         </TableCell>
@@ -523,22 +594,40 @@ export default function SubscriptionsPage() {
                           })}
                         </TableCell>
                         <TableCell className="text-right">
-                          {canRecordPayments ? (
-                            <Button
-                              onClick={() => {
-                                setSelectedSubId(sub.id);
-                                setAmount(sub.monthlyFee.toString());
-                                setIsPaymentModalOpen(true);
-                              }}
-                              variant="secondary"
-                              size="sm"
-                              className="h-8 text-xs"
-                            >
-                              Record Pay
-                            </Button>
-                          ) : (
-                            <span className="text-xs text-slate-500">Read only</span>
-                          )}
+                          <div className="flex items-center justify-end gap-2">
+                            {canVerifyPayments && (
+                              <Button
+                                onClick={() => void handleToggleBlock(sub)}
+                                variant={
+                                  sub.status === 'PAUSED' || sub.status === 'CANCELLED'
+                                    ? 'emerald'
+                                    : 'destructive'
+                                }
+                                size="sm"
+                                className="h-8 text-xs"
+                              >
+                                {sub.status === 'PAUSED' || sub.status === 'CANCELLED'
+                                  ? 'Unblock'
+                                  : 'Block'}
+                              </Button>
+                            )}
+                            {canRecordPayments ? (
+                              <Button
+                                onClick={() => {
+                                  setSelectedSubId(sub.id);
+                                  setAmount(sub.monthlyFee.toString());
+                                  setIsPaymentModalOpen(true);
+                                }}
+                                variant="secondary"
+                                size="sm"
+                                className="h-8 text-xs"
+                              >
+                                Record Pay
+                              </Button>
+                            ) : (
+                              <span className="text-xs text-slate-500">Read only</span>
+                            )}
+                          </div>
                         </TableCell>
                       </TableRow>
                     );

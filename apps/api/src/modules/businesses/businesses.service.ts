@@ -5,6 +5,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { randomBytes } from 'crypto';
+import { NemotronClient } from '@agencybot/ai-engine';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateBusinessDto } from './dto/create-business.dto';
 import { UpdateBusinessDto } from './dto/update-business.dto';
@@ -13,6 +14,7 @@ import { SubscriptionPlan, SubscriptionStatus, ConversationStatus } from '../../
 @Injectable()
 export class BusinessesService {
   private readonly logger = new Logger(BusinessesService.name);
+  private readonly nemotron = new NemotronClient();
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -61,10 +63,11 @@ export class BusinessesService {
             plan: SubscriptionPlan.STARTER,
             status: SubscriptionStatus.TRIAL,
             currentPeriodStart: new Date(),
-            currentPeriodEnd: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
-            renewalDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
+            currentPeriodEnd: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+            renewalDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
             maxChannels: 2,
             maxConversationsPerMonth: 500,
+            notes: 'CYCLE:TRIAL',
           },
         },
       },
@@ -306,6 +309,126 @@ export class BusinessesService {
       totalContacts,
       activeChannels,
       messagesToday,
+    };
+  }
+
+  async verifyBusinessDetails(id: string) {
+    const business = await this.findOne(id);
+    const kbEntries = await this.prisma.knowledgeEntry.findMany({
+      where: { businessId: id, isActive: true },
+      select: { title: true, type: true, content: true },
+      take: 30,
+    });
+
+    const settings = (business.settings as Record<string, any>) || {};
+    const profileContact = (business.profile?.contactInfo as Record<string, any>) || {};
+    const phone = profileContact.phone || settings.phone || '';
+    const email = profileContact.email || settings.email || '';
+    const address = business.profile?.address || settings.address || '';
+    const operatingHours = business.profile?.operatingHours || settings.operatingHours || null;
+    const customInstructions =
+      settings.customInstructions || business.profile?.aiInstructions || '';
+
+    const missingCritical: string[] = [];
+    if (!business.description || business.description.trim().length < 25) {
+      missingCritical.push('Add a clear business description (at least 1–2 sentences about what you sell/offer).');
+    }
+    if (!phone) missingCritical.push('Add a customer service / owner WhatsApp phone number for alerts & handoffs.');
+    if (!email) missingCritical.push('Add a support email address.');
+    if (!address) missingCritical.push('Add business address or service location/delivery area.');
+    if (!operatingHours) missingCritical.push('Configure operating hours so the AI knows when you are open.');
+    if (kbEntries.length === 0) {
+      missingCritical.push('Add at least 1 Knowledge Base entry (FAQs, products, prices, or policies).');
+    }
+
+    const kbSummary = kbEntries.length
+      ? kbEntries.map((e) => `- [${e.type}] ${e.title} (${e.content.length} chars)`).join('\n')
+      : 'None added yet.';
+
+    const prompt = [
+      'You are an AI setup auditor for a WhatsApp & Instagram customer support bot.',
+      'Review this business profile and return ONLY valid JSON (no markdown code fences) with this exact shape:',
+      '{"score": number_0_to_100, "summary": "short Hinglish/English summary", "missingCritical": ["..."], "suggestions": [{"area": "Pricing | Products | Policies | Tone | Hours | Contact | FAQ", "recommendation": "...", "example": "..."}], "readyForLiveChat": boolean}',
+      '',
+      `Business Name: ${business.name}`,
+      `Industry: ${business.industry || 'Not set'}`,
+      `Description: ${business.description || 'Not set'}`,
+      `Phone: ${phone || 'Not set'}`,
+      `Email: ${email || 'Not set'}`,
+      `Address: ${address || 'Not set'}`,
+      `Timezone: ${business.timezone || 'Not set'}`,
+      `Tone: ${settings.tone || business.profile?.tone || 'Not set'}`,
+      `Default Language: ${business.profile?.defaultLanguage || 'Not set'}`,
+      `Custom AI Instructions: ${customInstructions || 'Not set'}`,
+      `Operating Hours Set: ${operatingHours ? 'Yes' : 'No'}`,
+      `Knowledge Base Entries (${kbEntries.length}):`,
+      kbSummary,
+    ].join('\n');
+
+    try {
+      const result = await this.nemotron.generateTextResponse({
+        messages: [
+          {
+            role: 'system',
+            content: 'Output strictly valid JSON only. Be practical, specific, and concise.',
+          },
+          { role: 'user', content: prompt },
+        ],
+        temperature: 0.2,
+        maxTokens: 700,
+      });
+
+      const raw = (result.content || '').trim();
+      const jsonMatch = raw.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]);
+        return {
+          score: Math.max(0, Math.min(100, Number(parsed.score) || 50)),
+          summary: String(parsed.summary || 'Business details reviewed.'),
+          missingCritical: Array.isArray(parsed.missingCritical)
+            ? parsed.missingCritical.map(String)
+            : missingCritical,
+          suggestions: Array.isArray(parsed.suggestions)
+            ? parsed.suggestions.slice(0, 6).map((s: any) => ({
+                area: String(s?.area || 'General'),
+                recommendation: String(s?.recommendation || ''),
+                example: s?.example ? String(s.example) : undefined,
+              }))
+            : [],
+          readyForLiveChat:
+            typeof parsed.readyForLiveChat === 'boolean'
+              ? parsed.readyForLiveChat
+              : missingCritical.length <= 1,
+        };
+      }
+    } catch (error: any) {
+      this.logger.warn(`AI business verification fallback for ${id}: ${error?.message}`);
+    }
+
+    const baseScore = Math.max(20, 100 - missingCritical.length * 14);
+    return {
+      score: baseScore,
+      summary:
+        missingCritical.length === 0
+          ? 'Profile looks solid and ready for live customer chats!'
+          : `${missingCritical.length} important detail(s) missing. Adding them will significantly improve AI answers.`,
+      missingCritical,
+      suggestions: [
+        {
+          area: 'Pricing & MOQ',
+          recommendation: 'Add starting prices, bulk/MOQ rules, and GST/shipping details in Knowledge Base.',
+          example: 'Starter plan: ₹399/month. 1-month free trial included.',
+        },
+        {
+          area: 'FAQs',
+          recommendation: 'Add the top 10 questions your customers ask every day (delivery time, warranty, refund, payment).',
+        },
+        {
+          area: 'Human Handoff Rules',
+          recommendation: 'Specify in Custom Instructions when the AI should alert you (e.g. bulk quotes, complaints, urgent calls).',
+        },
+      ],
+      readyForLiveChat: missingCritical.length <= 1,
     };
   }
 

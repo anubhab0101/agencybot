@@ -40,6 +40,31 @@ export class SendMediaDto {
   caption?: string;
 }
 
+export class SendDocumentDto {
+  @IsString()
+  number!: string;
+
+  @IsString()
+  @IsOptional()
+  documentUrl?: string;
+
+  @IsString()
+  @IsOptional()
+  documentBase64?: string;
+
+  @IsString()
+  @IsOptional()
+  fileName?: string;
+
+  @IsString()
+  @IsOptional()
+  mimetype?: string;
+
+  @IsString()
+  @IsOptional()
+  caption?: string;
+}
+
 export class RequestPairingCodeDto {
   @IsString()
   phone!: string;
@@ -123,6 +148,22 @@ export class ChannelsController {
     @Body() dto: SendMediaDto,
   ) {
     return this.whatsAppService.sendMedia(businessId, dto.number, dto.mediaUrl, dto.caption);
+  }
+
+  @Roles(UserRole.SUPERADMIN, UserRole.AGENCY_ADMIN, UserRole.BUSINESS_OWNER)
+  @HttpCode(HttpStatus.OK)
+  @Post('whatsapp/send-document')
+  async sendWhatsAppDocument(
+    @CurrentBusiness() businessId: string,
+    @Body() dto: SendDocumentDto,
+  ) {
+    return this.whatsAppService.sendDocument(businessId, dto.number, {
+      documentUrl: dto.documentUrl,
+      documentBase64: dto.documentBase64,
+      fileName: dto.fileName,
+      mimetype: dto.mimetype,
+      caption: dto.caption,
+    });
   }
 
   @Get()

@@ -173,6 +173,13 @@ export const api = {
     activeChannels: number;
     messagesToday: number;
   }>(`/businesses/${encodeURIComponent(id)}/stats`),
+  verifyBusinessDetails: (id: string) => fetchJson<{
+    score: number;
+    summary: string;
+    missingCritical: string[];
+    suggestions: Array<{ area: string; recommendation: string; example?: string }>;
+    readyForLiveChat: boolean;
+  }>(`/businesses/${encodeURIComponent(id)}/verify-details`, { method: 'POST' }),
   createBusiness: (data: Partial<Business>) => {
     const settings = {
       address: data.address,
@@ -356,6 +363,21 @@ export const api = {
       '/channels/whatsapp/send-media',
       { method: 'POST', body: JSON.stringify({ number, mediaUrl, caption }), businessId },
     ),
+  whatsAppSendDocument: (
+    payload: {
+      number: string;
+      documentUrl?: string;
+      documentBase64?: string;
+      fileName?: string;
+      mimetype?: string;
+      caption?: string;
+    },
+    businessId?: string,
+  ) =>
+    fetchJson<{ success: boolean; messageId: string | null; fileName: string }>(
+      '/channels/whatsapp/send-document',
+      { method: 'POST', body: JSON.stringify(payload), businessId },
+    ),
   whatsAppPairingCode: (phone: string, businessId?: string) =>
     fetchJson<{ pairingCode: string; phone: string }>(
       '/channels/whatsapp/pairing-code',
@@ -364,6 +386,23 @@ export const api = {
 
   // Subscriptions & Payments
   getSubscription: (businessId?: string) => fetchJson<any>('/subscriptions', { businessId }),
+  updateSubscriptionPlan: (
+    payload: {
+      plan?: string;
+      billingCycle?: 'TRIAL' | 'MONTHLY' | 'QUARTERLY' | 'HALF_YEARLY' | 'YEARLY';
+      status?: 'TRIAL' | 'ACTIVE' | 'PAUSED' | 'CANCELLED' | 'PAST_DUE' | 'EXPIRED';
+      renewalDate?: string;
+      maxChannels?: number;
+      maxConversationsPerMonth?: number;
+      notes?: string;
+    },
+    businessId?: string,
+  ) =>
+    fetchJson<any>('/subscriptions/plan', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+      businessId,
+    }),
   getPayments: (businessId?: string) => fetchJson<PaymentRecord[]>('/subscriptions/payments', { businessId }),
   recordPayment: (subscriptionId: string, payment: Partial<PaymentRecord>, businessId?: string) =>
     fetchJson<PaymentRecord>(`/subscriptions/${encodeURIComponent(subscriptionId)}/payments`, {

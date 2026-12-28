@@ -10,6 +10,7 @@ import {
   AlertTriangle,
   UserCheck,
   Send,
+  Paperclip,
   Tag,
   Clock,
   ChevronLeft,
@@ -19,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAgencyStore } from '@/lib/store';
+import { api } from '@/lib/api';
 import { useRealtime } from '@/hooks/useRealtime';
 import { useAudioAlert } from '@/hooks/useAudioAlert';
 import { Avatar } from '@/ui/Avatar';
@@ -64,6 +66,8 @@ function ConversationsContent() {
   const [sendError, setSendError] = React.useState('');
   const [conversationActionError, setConversationActionError] = React.useState('');
   const [isConversationActionPending, setIsConversationActionPending] = React.useState(false);
+  const [isSendingDocument, setIsSendingDocument] = React.useState(false);
+  const documentInputRef = React.useRef<HTMLInputElement | null>(null);
   const [isSending, setIsSending] = React.useState(false);
   const [mobileShowChat, setMobileShowChat] = React.useState(Boolean(requestedId));
   const [showContextSheet, setShowContextSheet] = React.useState(false);
@@ -176,6 +180,50 @@ function ConversationsContent() {
       setConversationActionError(error instanceof Error ? error.message : 'Could not update conversation control.');
     } finally {
       setIsConversationActionPending(false);
+    }
+  };
+
+  const handleDocumentSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !activeConversation) return;
+    if (activeConversation.channel !== 'WHATSAPP') {
+      setSendError('Sending PDF/documents is currently supported on WhatsApp chats.');
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      setSendError('File must be smaller than 15 MB.');
+      return;
+    }
+    const targetNumber = activeConversation.customer.phoneOrHandle;
+    if (!targetNumber) {
+      setSendError('Customer WhatsApp handle is unavailable.');
+      return;
+    }
+    setSendError('');
+    setIsSendingDocument(true);
+    try {
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Could not read file.'));
+        reader.readAsDataURL(file);
+      });
+      await api.whatsAppSendDocument(
+        {
+          number: targetNumber,
+          documentBase64: base64,
+          fileName: file.name,
+          mimetype: file.type || 'application/pdf',
+          caption: inputMessage.trim() || undefined,
+        },
+        activeConversation.businessId,
+      );
+      setInputMessage('');
+    } catch (error) {
+      setSendError(error instanceof Error ? error.message : 'Could not send document.');
+    } finally {
+      setIsSendingDocument(false);
     }
   };
 
@@ -637,6 +685,26 @@ function ConversationsContent() {
 
                 {/* Message Input Form */}
                 <form onSubmit={handleSendMessage} className="flex items-center gap-2 min-w-0">
+                  <input
+                    ref={documentInputRef}
+                    type="file"
+                    accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,application/pdf"
+                    onChange={handleDocumentSelected}
+                    className="hidden"
+                  />
+                  {activeConversation.channel === 'WHATSAPP' && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="icon"
+                      title="Send PDF or document"
+                      className="h-10 w-10 shrink-0"
+                      disabled={isSendingDocument}
+                      onClick={() => documentInputRef.current?.click()}
+                    >
+                      <Paperclip className="w-4 h-4" />
+                    </Button>
+                  )}
                   <div className="flex-1 min-w-0">
                     <Input
                       placeholder={

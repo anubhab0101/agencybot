@@ -1,4 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
+import * as fs from 'fs';
+import * as path from 'path';
 import { NemotronClient } from '@agencybot/ai-engine';
 import { NormalizedMessage } from './message-normalizer.js';
 import { RealtimeGateway } from '../realtime/realtime.gateway.js';
@@ -33,8 +35,21 @@ export class MediaHandler {
     // 1. Image handling with Nemotron VL
     if (contentType === 'IMAGE') {
       try {
-        const imageUrl = media?.url;
-        const imageBase64 = media?.base64;
+        let imageUrl = media?.url;
+        let imageBase64 = media?.base64;
+
+        // Local Baileys uploads are stored as relative `/uploads/...` paths, which
+        // Nemotron VL cannot fetch over HTTP. Load them from disk as base64 instead.
+        if (!imageBase64 && imageUrl && imageUrl.startsWith('/uploads/')) {
+          const uploadsRoot = path.resolve(process.cwd(), 'uploads');
+          const resolvedPath = path.resolve(process.cwd(), imageUrl.replace(/^\/+/, ''));
+          if (resolvedPath.startsWith(uploadsRoot) && fs.existsSync(resolvedPath)) {
+            imageBase64 = fs.readFileSync(resolvedPath).toString('base64');
+            imageUrl = undefined;
+          }
+        } else if (imageBase64 && imageUrl && !imageUrl.startsWith('https://')) {
+          imageUrl = undefined;
+        }
 
         if (!imageUrl && !imageBase64) {
           return {
@@ -55,7 +70,7 @@ export class MediaHandler {
         const analysisResult = await this.nemotron.analyzeImage({
           imageUrl,
           imageBase64,
-          mimeType: media?.mimeType || 'image/jpeg',
+          mimeType: (media?.mimeType || 'image/jpeg').split(';')[0]!.trim(),
           prompt,
         });
 
@@ -72,8 +87,10 @@ export class MediaHandler {
           imageAnalysis,
           notifyAdmin: false,
         };
-      } catch {
-        this.logger.error('Failed to analyze customer image with the configured AI provider.');
+      } catch (err: any) {
+        this.logger.error(
+          `Failed to analyze customer image with the configured AI provider: ${err?.message || err}`,
+        );
         return {
           processedText: text
             ? `${text}\n[Customer attached an image that could not be visually parsed]`

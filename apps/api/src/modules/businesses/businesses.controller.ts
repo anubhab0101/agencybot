@@ -118,6 +118,16 @@ export class BusinessesController {
   }
 
   @Roles(UserRole.SUPERADMIN, UserRole.AGENCY_ADMIN, UserRole.BUSINESS_OWNER)
+  @Post(':id/verify-details')
+  async verifyDetails(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    this.checkTenantAccess(user, id);
+    return this.businessesService.verifyBusinessDetails(id);
+  }
+
+  @Roles(UserRole.SUPERADMIN, UserRole.AGENCY_ADMIN, UserRole.BUSINESS_OWNER)
   @Post(':id/agent-trigger')
   async triggerAgentCreation(
     @Param('id') id: string,

@@ -258,15 +258,20 @@ export class KnowledgeService {
       return this.getEntryById(businessId, entryId);
     }
 
-    // Prepare replacement vectors before changing the entry or removing its current index.
+    // Prepare replacement chunks; fall back to unembedded text chunks if embedding provider fails.
     const chunks = this.chunker.chunkText(nextContent);
-    const chunkRows = await this.prepareIndexedChunks(businessId, entryId, chunks, nextTitle);
+    const { chunkRows, indexingStatus } = await this.buildChunksWithFallback(
+      businessId,
+      entryId,
+      chunks,
+      nextTitle,
+    );
     await this.prisma.$transaction(async (transaction) => {
       await transaction.knowledgeEntry.update({
         where: { id: entryId },
         data: {
           ...entryData,
-          metadata: { ...nextMetadata, indexingStatus: 'READY' } as any,
+          metadata: { ...nextMetadata, indexingStatus } as any,
         },
       });
       await transaction.knowledgeChunk.deleteMany({ where: { entryId, businessId } });
@@ -304,7 +309,12 @@ export class KnowledgeService {
     }
 
     const chunks = this.chunker.chunkText(entry.content);
-    const chunkRows = await this.prepareIndexedChunks(businessId, entry.id, chunks, entry.title);
+    const { chunkRows, indexingStatus } = await this.buildChunksWithFallback(
+      businessId,
+      entry.id,
+      chunks,
+      entry.title,
+    );
     const metadata = (entry.metadata as Record<string, unknown>) || {};
 
     await this.prisma.$transaction(async (transaction) => {
@@ -315,12 +325,12 @@ export class KnowledgeService {
       await transaction.knowledgeEntry.update({
         where: { id: entryId },
         data: {
-          metadata: { ...metadata, indexingStatus: 'READY' } as any,
+          metadata: { ...metadata, indexingStatus } as any,
         },
       });
     });
 
-    return { success: true, chunksCount: chunks.length };
+    return { success: true, chunksCount: chunks.length, indexingStatus };
   }
 
   private async prepareIndexedChunks(
@@ -367,24 +377,20 @@ export class KnowledgeService {
     }
   }
 
-  /** Generates embeddings when available; falls back to storing unembedded text chunks so KB stays usable. */
-  private async indexChunks(
+  private async buildChunksWithFallback(
     businessId: string,
     entryId: string,
     chunks: Array<{ content: string; chunkIndex: number; tokenCount: number }>,
     entryTitle: string,
-  ) {
-    let chunkRows: Prisma.KnowledgeChunkCreateManyInput[];
-    let indexingStatus: 'READY' | 'PENDING' = 'READY';
-
+  ): Promise<{ chunkRows: Prisma.KnowledgeChunkCreateManyInput[]; indexingStatus: 'READY' | 'PENDING' }> {
     try {
-      chunkRows = await this.prepareIndexedChunks(businessId, entryId, chunks, entryTitle);
+      const chunkRows = await this.prepareIndexedChunks(businessId, entryId, chunks, entryTitle);
+      return { chunkRows, indexingStatus: 'READY' };
     } catch {
-      indexingStatus = 'PENDING';
       this.logger.warn(
         `Embedding provider unavailable for entry ${entryId}; saving ${chunks.length} text chunks with PENDING vector status so AI can still read them.`,
       );
-      chunkRows = chunks.map((chunk) => ({
+      const chunkRows = chunks.map((chunk) => ({
         businessId,
         entryId,
         chunkIndex: chunk.chunkIndex,
@@ -396,7 +402,23 @@ export class KnowledgeService {
           indexingStatus: 'PENDING',
         },
       }));
+      return { chunkRows, indexingStatus: 'PENDING' };
     }
+  }
+
+  /** Generates embeddings when available; falls back to storing unembedded text chunks so KB stays usable. */
+  private async indexChunks(
+    businessId: string,
+    entryId: string,
+    chunks: Array<{ content: string; chunkIndex: number; tokenCount: number }>,
+    entryTitle: string,
+  ) {
+    const { chunkRows, indexingStatus } = await this.buildChunksWithFallback(
+      businessId,
+      entryId,
+      chunks,
+      entryTitle,
+    );
 
     const entry = await this.prisma.knowledgeEntry.findFirst({
       where: { id: entryId, businessId },

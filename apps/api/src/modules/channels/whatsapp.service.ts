@@ -712,6 +712,9 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       let text = '';
       let mediaUrl: string | null = null;
       let mediaType: string | null = null;
+      let mediaMimeType: string | null = null;
+      let mediaFileName: string | null = null;
+      let imageBase64: string | undefined;
       let contentType = 'TEXT';
 
       if (message.conversation) {
@@ -720,38 +723,95 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       } else if (message.extendedTextMessage?.text) {
         contentType = 'TEXT';
         text = message.extendedTextMessage.text;
+      } else if (message.reactionMessage) {
+        const emoji = String(message.reactionMessage.text || '').trim();
+        if (!emoji) continue; // Ignore reaction removals
+        contentType = 'TEXT';
+        text = `[Customer reacted with ${emoji}]`;
+      } else if (message.stickerMessage) {
+        contentType = 'IMAGE';
+        mediaType = 'image';
+        mediaMimeType = message.stickerMessage.mimetype || 'image/webp';
+        text = '[Customer sent a sticker]';
+        try {
+          const downloaded = await this.downloadAndStoreMedia(socket, msg, businessId, mediaMimeType);
+          mediaUrl = downloaded.url;
+          imageBase64 = downloaded.base64;
+        } catch (err: any) {
+          this.logger.warn(`Failed to download sticker: ${err?.message}`);
+        }
       } else if (message.imageMessage) {
         contentType = 'IMAGE';
         mediaType = 'image';
+        mediaMimeType = message.imageMessage.mimetype || 'image/jpeg';
+        text = String(message.imageMessage.caption || '').trim();
         try {
-          mediaUrl = await this.downloadAndStoreMedia(socket, msg, businessId);
+          const downloaded = await this.downloadAndStoreMedia(socket, msg, businessId, mediaMimeType);
+          mediaUrl = downloaded.url;
+          imageBase64 = downloaded.base64;
         } catch (err: any) {
           this.logger.error(`Failed to download image: ${err?.message}`);
         }
       } else if (message.videoMessage) {
         contentType = 'VIDEO';
         mediaType = 'video';
+        mediaMimeType = message.videoMessage.mimetype || 'video/mp4';
+        text = String(message.videoMessage.caption || '').trim();
         try {
-          mediaUrl = await this.downloadAndStoreMedia(socket, msg, businessId);
+          const downloaded = await this.downloadAndStoreMedia(socket, msg, businessId, mediaMimeType);
+          mediaUrl = downloaded.url;
         } catch (err: any) {
           this.logger.error(`Failed to download video: ${err?.message}`);
         }
       } else if (message.audioMessage) {
         contentType = 'AUDIO';
         mediaType = 'audio';
+        mediaMimeType = message.audioMessage.mimetype || 'audio/ogg';
         try {
-          mediaUrl = await this.downloadAndStoreMedia(socket, msg, businessId);
+          const downloaded = await this.downloadAndStoreMedia(socket, msg, businessId, mediaMimeType);
+          mediaUrl = downloaded.url;
         } catch (err: any) {
           this.logger.error(`Failed to download audio: ${err?.message}`);
         }
       } else if (message.documentMessage) {
         contentType = 'DOCUMENT';
         mediaType = 'document';
+        mediaMimeType = message.documentMessage.mimetype || 'application/pdf';
+        mediaFileName = String(message.documentMessage.fileName || message.documentMessage.title || 'document.pdf');
+        text = String(message.documentMessage.caption || message.documentMessage.title || '').trim();
         try {
-          mediaUrl = await this.downloadAndStoreMedia(socket, msg, businessId);
+          const downloaded = await this.downloadAndStoreMedia(socket, msg, businessId, mediaMimeType, mediaFileName);
+          mediaUrl = downloaded.url;
         } catch (err: any) {
           this.logger.error(`Failed to download document: ${err?.message}`);
         }
+      } else if (message.locationMessage) {
+        contentType = 'LOCATION';
+        const loc = message.locationMessage;
+        const label = [loc.name, loc.address].filter(Boolean).join(', ');
+        text = label
+          ? `Shared location: ${label} (${loc.degreesLatitude}, ${loc.degreesLongitude})`
+          : `Shared location: (${loc.degreesLatitude}, ${loc.degreesLongitude})`;
+      } else if (message.contactMessage) {
+        contentType = 'TEXT';
+        text = `[Shared contact: ${message.contactMessage.displayName || 'Contact'}]`;
+      } else if (message.buttonsResponseMessage) {
+        contentType = 'INTERACTIVE';
+        text = String(
+          message.buttonsResponseMessage.selectedDisplayText ||
+            message.buttonsResponseMessage.selectedButtonId ||
+            '',
+        ).trim();
+      } else if (message.listResponseMessage) {
+        contentType = 'INTERACTIVE';
+        text = String(
+          message.listResponseMessage.title ||
+            message.listResponseMessage.singleSelectReply?.selectedRowId ||
+            '',
+        ).trim();
+      } else if (!text && !mediaUrl) {
+        this.logger.log(`Ignoring unsupported WhatsApp message payload keys: ${Object.keys(message).join(', ')}`);
+        continue;
       }
 
       // Find or create channel
@@ -883,17 +943,20 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
         direction: 'INBOUND',
         contentType: contentType as NormalizedMessage['contentType'],
         text: text.trim() || undefined,
-        media: mediaUrl
+        media: mediaUrl || imageBase64
           ? {
-              url: mediaUrl,
+              url: mediaUrl || undefined,
+              base64: imageBase64,
+              fileName: mediaFileName || undefined,
               mimeType:
-                mediaType === 'image'
+                mediaMimeType ||
+                (mediaType === 'image'
                   ? 'image/jpeg'
                   : mediaType === 'video'
                     ? 'video/mp4'
                     : mediaType === 'audio'
                       ? 'audio/ogg'
-                      : 'application/octet-stream',
+                      : 'application/octet-stream'),
             }
           : undefined,
         isFromMe: false,
@@ -1099,10 +1162,29 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     socket: WASocket,
     waMessage: any,
     businessId: string,
-  ): Promise<string> {
+    mimeType?: string,
+    originalFileName?: string,
+  ): Promise<{ url: string; base64?: string }> {
     // `waMessage` is the full WAMessage (key + message) that baileys expects.
     const buffer = await socket.downloadMediaMessage(waMessage, 'buffer', {});
-    const fileName = `whatsapp_${businessId}_${Date.now()}`;
+    const mime = (mimeType || '').split(';')[0]!.trim().toLowerCase();
+    const extByMime: Record<string, string> = {
+      'image/jpeg': '.jpg',
+      'image/jpg': '.jpg',
+      'image/png': '.png',
+      'image/webp': '.webp',
+      'image/gif': '.gif',
+      'video/mp4': '.mp4',
+      'audio/ogg': '.ogg',
+      'audio/mpeg': '.mp3',
+      'audio/mp4': '.m4a',
+      'application/pdf': '.pdf',
+      'text/plain': '.txt',
+      'text/csv': '.csv',
+    };
+    const safeOrigExt = originalFileName ? path.extname(originalFileName).replace(/[^a-zA-Z0-9.]/g, '') : '';
+    const ext = extByMime[mime] || safeOrigExt || '';
+    const fileName = `whatsapp_${businessId}_${Date.now()}${ext}`;
     const uploadDir = path.join(
       process.cwd(),
       'uploads',
@@ -1114,7 +1196,12 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     }
     const filePath = path.join(uploadDir, fileName);
     fs.writeFileSync(filePath, buffer);
-    return `/uploads/whatsapp/${businessId}/${fileName}`;
+    const shouldIncludeBase64 =
+      mime.startsWith('image/') && buffer.length <= 10 * 1024 * 1024;
+    return {
+      url: `/uploads/whatsapp/${businessId}/${fileName}`,
+      base64: shouldIncludeBase64 ? buffer.toString('base64') : undefined,
+    };
   }
 
   /* =========================================================================
@@ -1176,12 +1263,84 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     }
 
     const cleanNumber = number.includes('@') ? number : `${number}@s.whatsapp.net`;
+    const lowerUrl = mediaUrl.toLowerCase();
+    const isPdfOrDoc =
+      lowerUrl.endsWith('.pdf') ||
+      lowerUrl.endsWith('.doc') ||
+      lowerUrl.endsWith('.docx') ||
+      lowerUrl.endsWith('.xls') ||
+      lowerUrl.endsWith('.xlsx') ||
+      lowerUrl.endsWith('.ppt') ||
+      lowerUrl.endsWith('.pptx') ||
+      lowerUrl.endsWith('.txt') ||
+      lowerUrl.endsWith('.csv');
+
+    if (isPdfOrDoc) {
+      const fileName = path.basename(mediaUrl.split('?')[0] || 'document.pdf');
+      const mimetype = lowerUrl.endsWith('.pdf')
+        ? 'application/pdf'
+        : 'application/octet-stream';
+      return this.sendDocument(businessId, cleanNumber, {
+        documentUrl: mediaUrl,
+        fileName,
+        mimetype,
+        caption,
+      });
+    }
+
     const result = await session.socket.sendMessage(cleanNumber, {
       image: { url: mediaUrl },
       caption,
     });
     this.trackBotSentMessageId(result?.key?.id);
     return { success: true, messageId: result?.key?.id, timestamp: new Date() };
+  }
+
+  async sendDocument(
+    businessId: string,
+    number: string,
+    options: {
+      documentUrl?: string;
+      documentBase64?: string;
+      fileName?: string;
+      mimetype?: string;
+      caption?: string;
+    },
+  ) {
+    const session = this.sessions.get(this.getSessionKey(businessId));
+    if (!session?.socket || session.socket.status !== 'open') {
+      throw new ServiceUnavailableException(
+        'WhatsApp is not connected. Please scan the QR code first.',
+      );
+    }
+
+    const cleanNumber = number.includes('@') ? number : `${number}@s.whatsapp.net`;
+    const fileName = (options.fileName || 'document.pdf').trim();
+    const mimetype = (options.mimetype || 'application/pdf').trim();
+
+    let documentPayload: Buffer | { url: string };
+    if (options.documentBase64) {
+      const cleaned = options.documentBase64.includes(',')
+        ? options.documentBase64.split(',').pop() || ''
+        : options.documentBase64;
+      documentPayload = Buffer.from(cleaned, 'base64');
+    } else if (options.documentUrl) {
+      documentPayload = { url: options.documentUrl };
+    } else {
+      throw new BadRequestException('Either documentUrl or documentBase64 is required');
+    }
+
+    const result = await session.socket.sendMessage(cleanNumber, {
+      document: documentPayload,
+      mimetype,
+      fileName,
+      caption: options.caption,
+    });
+    this.trackBotSentMessageId(result?.key?.id);
+    this.logger.log(
+      `Sent WhatsApp document "${fileName}" to ${cleanNumber} (business=${businessId}, messageId=${result?.key?.id || 'n/a'})`,
+    );
+    return { success: true, messageId: result?.key?.id, fileName, timestamp: new Date() };
   }
 
   async requestPairingCode(businessId: string, phoneNumber: string) {

@@ -5,7 +5,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { UpdatePlanDto } from './dto/update-plan.dto';
+import { BillingCycle, UpdatePlanDto } from './dto/update-plan.dto';
 import { CreatePaymentDto } from './dto/create-payment.dto';
 import { VerifyPaymentDto } from './dto/verify-payment.dto';
 import {
@@ -14,6 +14,14 @@ import {
   PaymentStatus,
   PaymentMethod,
 } from '../../common/types';
+
+const BILLING_CYCLE_DAYS: Record<BillingCycle, number> = {
+  TRIAL: 30, // 1 month free trial
+  MONTHLY: 30,
+  QUARTERLY: 90,
+  HALF_YEARLY: 180,
+  YEARLY: 365,
+};
 
 @Injectable()
 export class SubscriptionsService {
@@ -34,9 +42,9 @@ export class SubscriptionsService {
     });
 
     if (!subscription) {
-      // Auto-create a default starter subscription if missing
+      // Auto-create a default 1-month (30-day) free trial subscription if missing
       const now = new Date();
-      const trialEnd = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000);
+      const trialEnd = new Date(now.getTime() + BILLING_CYCLE_DAYS.TRIAL * 24 * 60 * 60 * 1000);
 
       subscription = await this.prisma.subscription.create({
         data: {
@@ -48,6 +56,7 @@ export class SubscriptionsService {
           renewalDate: trialEnd,
           maxChannels: 2,
           maxConversationsPerMonth: 500,
+          notes: 'CYCLE:TRIAL',
         },
         include: {
           payments: true,
@@ -55,31 +64,60 @@ export class SubscriptionsService {
       });
     }
 
-    // Check status expiration
-    return this.refreshSubscriptionStatus(subscription);
+    // Check status expiration and attach parsed billingCycle
+    const refreshed = await this.refreshSubscriptionStatus(subscription);
+    return {
+      ...refreshed,
+      billingCycle: this.parseBillingCycle(refreshed.notes, refreshed.status),
+    };
   }
 
   async updatePlan(businessId: string, dto: UpdatePlanDto) {
     const current = await this.getSubscription(businessId);
 
-    const planLimits = this.getPlanDefaults(dto.plan);
+    const nextPlan = dto.plan || (current.plan as SubscriptionPlan);
+    const planLimits = this.getPlanDefaults(nextPlan);
+    const billingCycle: BillingCycle =
+      dto.billingCycle || (current.billingCycle as BillingCycle) || 'MONTHLY';
+    const nextStatus =
+      dto.status ||
+      (billingCycle === 'TRIAL' ? SubscriptionStatus.TRIAL : SubscriptionStatus.ACTIVE);
+    const durationDays = BILLING_CYCLE_DAYS[billingCycle] || 30;
+    const now = new Date();
+
+    const shouldRecomputeRenewal =
+      dto.renewalDate !== undefined ||
+      dto.billingCycle !== undefined ||
+      (dto.status === 'ACTIVE' && current.status !== 'ACTIVE');
     const renewalDate = dto.renewalDate
       ? new Date(dto.renewalDate)
-      : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+      : shouldRecomputeRenewal
+        ? new Date(now.getTime() + durationDays * 24 * 60 * 60 * 1000)
+        : current.renewalDate || new Date(now.getTime() + durationDays * 24 * 60 * 60 * 1000);
 
-    return this.prisma.subscription.update({
+    const updatedNotes = this.writeBillingCycleNote(dto.notes ?? current.notes, billingCycle);
+
+    const updated = await this.prisma.subscription.update({
       where: { id: current.id },
       data: {
-        plan: dto.plan,
-        status: SubscriptionStatus.ACTIVE,
-        maxChannels: dto.maxChannels || planLimits.maxChannels,
+        plan: nextPlan,
+        status: nextStatus,
+        maxChannels: dto.maxChannels || current.maxChannels || planLimits.maxChannels,
         maxConversationsPerMonth:
-          dto.maxConversationsPerMonth || planLimits.maxConversationsPerMonth,
-        currentPeriodStart: new Date(),
+          dto.maxConversationsPerMonth ||
+          current.maxConversationsPerMonth ||
+          planLimits.maxConversationsPerMonth,
+        ...(shouldRecomputeRenewal ? { currentPeriodStart: now } : {}),
         currentPeriodEnd: renewalDate,
         renewalDate,
+        notes: updatedNotes,
       },
     });
+
+    return {
+      ...updated,
+      billingCycle,
+    };
   }
 
   async recordManualPayment(
@@ -173,7 +211,12 @@ export class SubscriptionsService {
         const currentEnd = payment.subscription?.currentPeriodEnd || new Date();
         const now = new Date();
         const baseDate = currentEnd > now ? currentEnd : now;
-        const newRenewalDate = new Date(baseDate.getTime() + 30 * 24 * 60 * 60 * 1000);
+        const cycle = this.parseBillingCycle(
+          payment.subscription?.notes,
+          payment.subscription?.status,
+        );
+        const days = cycle === 'TRIAL' ? 30 : BILLING_CYCLE_DAYS[cycle] || 30;
+        const newRenewalDate = new Date(baseDate.getTime() + days * 24 * 60 * 60 * 1000);
         await transaction.subscription.update({
           where: { id: payment.subscriptionId },
           data: {
@@ -195,13 +238,30 @@ export class SubscriptionsService {
     });
   }
 
+  private parseBillingCycle(notes?: string | null, status?: string | null): BillingCycle {
+    const match = (notes || '').match(/CYCLE:(TRIAL|MONTHLY|QUARTERLY|HALF_YEARLY|YEARLY)/i);
+    if (match?.[1]) {
+      return match[1].toUpperCase() as BillingCycle;
+    }
+    if (status === SubscriptionStatus.TRIAL) return 'TRIAL';
+    return 'MONTHLY';
+  }
+
+  private writeBillingCycleNote(notes: string | null | undefined, cycle: BillingCycle): string {
+    const cleaned = (notes || '')
+      .replace(/CYCLE:(TRIAL|MONTHLY|QUARTERLY|HALF_YEARLY|YEARLY)/gi, '')
+      .trim();
+    return cleaned ? `CYCLE:${cycle}\n${cleaned}` : `CYCLE:${cycle}`;
+  }
+
   private async refreshSubscriptionStatus(subscription: any) {
     const now = new Date();
     if (
       subscription.renewalDate &&
       subscription.renewalDate < now &&
       subscription.status !== SubscriptionStatus.CANCELLED &&
-      subscription.status !== SubscriptionStatus.PAST_DUE
+      subscription.status !== SubscriptionStatus.PAST_DUE &&
+      subscription.status !== 'PAUSED'
     ) {
       return this.prisma.subscription.update({
         where: { id: subscription.id },
