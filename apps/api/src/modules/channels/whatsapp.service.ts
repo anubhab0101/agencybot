@@ -1444,10 +1444,22 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
   }
 
   async requestPairingCode(businessId: string, phoneNumber: string) {
+    let digits = phoneNumber.replace(/\D/g, '');
+    if (digits.length === 10) {
+      digits = `91${digits}`;
+    }
+    if (digits.length < 10 || digits.length > 15) {
+      throw new BadRequestException(
+        'Invalid phone number. Include country code (e.g. 919876543210)',
+      );
+    }
+
     let session = this.sessions.get(this.getSessionKey(businessId));
-    if (!session?.socket) {
+    let createdFresh = false;
+    if (!session?.socket || session.socket.status === 'closed') {
       await this.createInstance(businessId, 'WhatsApp Business');
       session = this.sessions.get(this.getSessionKey(businessId));
+      createdFresh = true;
     }
     if (!session?.socket) {
       throw new ServiceUnavailableException(
@@ -1455,22 +1467,24 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
-    const digits = phoneNumber.replace(/\D/g, '');
-    if (digits.length < 7 || digits.length > 15) {
-      throw new BadRequestException('Invalid phone number. Include country code (e.g. 919876543210)');
+    // Wait briefly so the WebSocket completes initial handshake before requesting link code.
+    if (createdFresh) {
+      await new Promise((r) => setTimeout(r, 2500));
     }
 
-    // Wait up to 5 seconds if socket is still initializing
-    let attempts = 0;
-    while (!session.socket && attempts < 10) {
-      await new Promise((r) => setTimeout(r, 500));
-      attempts++;
+    try {
+      // Baileys expects digits only (NO "@s.whatsapp.net" suffix).
+      const pairingCode = await session.socket.requestPairingCode(digits);
+      this.logger.log(`Generated WhatsApp pairing code for business ${businessId} (+${digits})`);
+      return { pairingCode, phone: `+${digits}` };
+    } catch (error: any) {
+      this.logger.error(
+        `Failed to generate WhatsApp pairing code for ${businessId}: ${error?.message || error}`,
+      );
+      throw new ServiceUnavailableException(
+        error?.message || 'Could not generate WhatsApp pairing code. Wait a moment and try again.',
+      );
     }
-
-    const pairingCode = await session.socket.requestPairingCode(
-      `${digits}@s.whatsapp.net`,
-    );
-    return { pairingCode, phone: `+${digits}` };
   }
 
   /* =========================================================================
