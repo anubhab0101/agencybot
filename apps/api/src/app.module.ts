@@ -87,7 +87,6 @@ export class AppModule implements NestModule {
         { path: 'auth/refresh', method: RequestMethod.POST },
         { path: 'health', method: RequestMethod.GET },
         { path: 'webhooks/(.*)', method: RequestMethod.ALL },
-        { path: 'uploads/(.*)', method: RequestMethod.GET },
       )
       .forRoutes('*');
   }

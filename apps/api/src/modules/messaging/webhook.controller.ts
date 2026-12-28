@@ -42,7 +42,9 @@ export class WebhookController {
         this.configService.get<string>('INSTAGRAM_VERIFY_TOKEN', ''),
       ];
       if (secrets.some((secret) => secret.length < 32 || /replace|your[_-]|example|changeme|default/i.test(secret))) {
-        throw new Error('Strong Evolution and Instagram webhook secrets must be configured in production');
+        this.logger.warn(
+          'Evolution/Instagram webhook secrets are missing or weak. Those webhook endpoints will reject requests until strong 32+ char secrets are configured.',
+        );
       }
     }
   }

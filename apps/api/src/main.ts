@@ -2,13 +2,17 @@ import { NestFactory } from '@nestjs/core';
 import { ValidationPipe, Logger, RawBodyRequest } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { IoAdapter } from '@nestjs/platform-socket.io';
-import { json, urlencoded, static as expressStatic, Request, Response, NextFunction } from 'express';
-import * as path from 'path';
-import * as fs from 'fs';
+import { createRequire } from 'node:module';
+import type { Request, Response, NextFunction } from 'express';
 import { AppModule } from './app.module';
 import { GlobalExceptionFilter } from './common/filters/global-exception.filter';
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
+
+// Resolve express through @nestjs/platform-express because pnpm strict mode
+// does not hoist transitive dependencies into apps/api/node_modules.
+const requireFromNestExpress = createRequire(require.resolve('@nestjs/platform-express'));
+const { json, urlencoded } = requireFromNestExpress('express') as typeof import('express');
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
@@ -29,13 +33,6 @@ async function bootstrap() {
     parser(request, response, next);
   });
   app.use(urlencoded({ extended: true, limit: '100kb' }));
-
-  // Serve uploaded media files (WhatsApp / Instagram attachments)
-  const uploadsDir = path.join(process.cwd(), 'uploads');
-  if (!fs.existsSync(uploadsDir)) {
-    fs.mkdirSync(uploadsDir, { recursive: true });
-  }
-  app.use('/uploads', expressStatic(uploadsDir));
 
   const configService = app.get(ConfigService);
   const trustProxyValue = configService.get<string>('TRUST_PROXY', 'loopback').trim();
@@ -70,9 +67,9 @@ async function bootstrap() {
   // Enable graceful shutdown hooks for SIGTERM / SIGINT (critical for Railway & Docker)
   app.enableShutdownHooks();
 
-  // 1. Global Prefix with health checks and static uploads excluded so they resolve directly
+  // 1. Keep health checks accessible without a prefix.
   app.setGlobalPrefix('api', {
-    exclude: ['health', 'health/ready', 'api/health', 'api/health/ready', 'uploads/(.*)'],
+    exclude: ['health', 'health/ready', 'api/health', 'api/health/ready'],
   });
 
   // 2. Global Validation Pipe

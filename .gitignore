@@ -28,6 +28,12 @@ pnpm-debug.log*
 .env.production
 !.env.example
 
+# Private WhatsApp state and customer media (repo-root or API working directory)
+/sessions/
+/uploads/
+/apps/api/sessions/
+/apps/api/uploads/
+
 # Test coverage
 coverage/
 *.lcov

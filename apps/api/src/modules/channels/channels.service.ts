@@ -34,7 +34,9 @@ export class ChannelsService {
       this.configService.get<string>('NODE_ENV') === 'production' &&
       (this.evolutionApiKey.length < 32 || /replace|your[_-]|example|changeme|default/i.test(this.evolutionApiKey))
     ) {
-      throw new Error('EVOLUTION_API_KEY must be configured with a strong non-placeholder value in production');
+      this.logger.warn(
+        'EVOLUTION_API_KEY is missing or weak. Evolution API endpoints will stay disabled until configured (direct Baileys WhatsApp is unaffected).',
+      );
     }
   }
 

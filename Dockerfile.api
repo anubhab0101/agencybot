@@ -56,6 +56,9 @@ COPY --from=builder /app/pnpm-workspace.yaml ./pnpm-workspace.yaml
 COPY --from=builder /app/packages ./packages
 COPY --from=builder /app/apps/api ./apps/api
 
+# Start with empty private runtime directories writable by the non-root API.
+RUN mkdir -p sessions uploads && chown nestjs:nodejs sessions uploads && chmod 700 sessions uploads
+
 USER nestjs
 
 EXPOSE 3001

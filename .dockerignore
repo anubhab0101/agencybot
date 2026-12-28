@@ -1,11 +1,18 @@
-node_modules
+**/node_modules
 .next
 dist
 .turbo
 .git
 .github
 *.log
-.env
-.env.local
-.env*.local
+**/.env
+**/.env.*
+**/.env*.local
+!**/.env.example
 coverage
+
+# Never send linked-device credentials or customer media to the builder.
+sessions
+uploads
+apps/api/sessions
+apps/api/uploads

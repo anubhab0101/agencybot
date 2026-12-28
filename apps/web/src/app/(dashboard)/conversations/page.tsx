@@ -22,6 +22,7 @@ import { useAgencyStore } from '@/lib/store';
 import { useRealtime } from '@/hooks/useRealtime';
 import { useAudioAlert } from '@/hooks/useAudioAlert';
 import { Avatar } from '@/ui/Avatar';
+import { ConversationAttachment } from '@/ui/ConversationAttachment';
 import { Badge } from '@/ui/Badge';
 import { Button } from '@/ui/Button';
 import { Alert } from '@/ui/Alert';
@@ -551,13 +552,8 @@ function ConversationsContent() {
                         {/* Media Image Attachment */}
                         {msg.mediaType === 'image' && msg.mediaUrl && (
                           <div className="mb-2 rounded-lg overflow-hidden border border-slate-700">
-                            <img
-                              src={msg.mediaUrl}
-                              alt="Customer Attachment"
-                              loading="lazy"
-                              decoding="async"
-                              className="w-full max-h-60 object-cover"
-                            />
+                            <ConversationAttachment kind="image" mediaUrl={msg.mediaUrl} messageId={msg.id}
+                              conversationId={activeConversation.id} businessId={activeConversation.businessId} />
                           </div>
                         )}
 
@@ -565,7 +561,8 @@ function ConversationsContent() {
                         {msg.mediaType === 'audio' && (
                           <div className="mb-2 rounded-lg border border-slate-700/60 bg-slate-950/50 p-2">
                             {msg.mediaUrl ? (
-                              <audio controls className="max-w-full" src={msg.mediaUrl}>Audio playback is not supported by this browser.</audio>
+                              <ConversationAttachment kind="audio" mediaUrl={msg.mediaUrl} messageId={msg.id}
+                                conversationId={activeConversation.id} businessId={activeConversation.businessId} />
                             ) : (
                               <span className="text-xs text-slate-400">Audio attachment URL unavailable</span>
                             )}

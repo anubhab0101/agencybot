@@ -119,6 +119,20 @@ async function fetchJson<T>(endpoint: string, options?: FetchOptions, canRefresh
   return unwrapResponse<T>(payload);
 }
 
+// Only application-generated API paths (never a message's media URL) receive credentials.
+export async function fetchAttachment(conversationId: string, messageId: string, businessId: string, signal: AbortSignal): Promise<Blob> {
+  const endpoint = `${API_BASE_URL}/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/attachment`;
+  const load = () => {
+    const token = getAccessToken();
+    if (!token) throw new ApiError('Sign in to view this attachment', 401);
+    return fetch(endpoint, { headers: { Authorization: `Bearer ${token}`, 'X-Business-ID': businessId }, signal, cache: 'no-store', redirect: 'error' });
+  };
+  let response = await load();
+  if (response.status === 401 && await refreshAccessToken()) response = await load();
+  if (!response.ok) throw new ApiError('Attachment unavailable', response.status);
+  return response.blob();
+}
+
 export const api = {
   login: async (email: string, password: string) => {
     const result = await fetchJson<Omit<AppSession, 'tokens'> & { user: AppSession['user']; tokens: SessionTokens }>(
