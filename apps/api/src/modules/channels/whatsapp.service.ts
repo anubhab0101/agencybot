@@ -14,6 +14,8 @@ import {
   makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
+  fetchLatestBaileysVersion,
+  Browsers,
   type WASocket,
 } from '@whiskeysockets/baileys';
 import * as qrcode from 'qrcode';
@@ -136,32 +138,99 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     this.sessions.clear();
   }
 
-  private async restorePairedSessions() {
-    const sessionsRoot = path.join(process.cwd(), 'sessions');
-    if (!fs.existsSync(sessionsRoot)) return;
-
-    let entries: fs.Dirent[];
+  private snapshotAuthFiles(businessId: string): Record<string, string> | null {
+    const folder = this.getSessionFolder(businessId);
+    if (!fs.existsSync(folder)) return null;
     try {
-      entries = fs.readdirSync(sessionsRoot, { withFileTypes: true });
+      const files: Record<string, string> = {};
+      let totalBytes = 0;
+      for (const name of fs.readdirSync(folder)) {
+        if (!name.endsWith('.json')) continue;
+        const fullPath = path.join(folder, name);
+        const stat = fs.statSync(fullPath);
+        if (!stat.isFile()) continue;
+        totalBytes += stat.size;
+        if (totalBytes > 2 * 1024 * 1024) {
+          this.logger.warn(`WhatsApp auth snapshot for ${businessId} exceeded 2MB; skipping extra key files`);
+          break;
+        }
+        files[name] = fs.readFileSync(fullPath, 'utf8');
+      }
+      return files['creds.json'] ? files : null;
     } catch (error: any) {
-      this.logger.warn(`Could not scan WhatsApp sessions directory: ${error?.message}`);
+      this.logger.warn(`Failed to snapshot WhatsApp auth files for ${businessId}: ${error?.message}`);
+      return null;
+    }
+  }
+
+  private restoreAuthFilesFromDb(businessId: string, files: Record<string, unknown>): boolean {
+    if (!files || typeof files !== 'object' || typeof files['creds.json'] !== 'string') {
+      return false;
+    }
+    const folder = this.getSessionFolder(businessId);
+    try {
+      if (!fs.existsSync(folder)) {
+        fs.mkdirSync(folder, { recursive: true });
+      }
+      for (const [name, content] of Object.entries(files)) {
+        if (!name.endsWith('.json') || name.includes('/') || name.includes('\\') || name.includes('..')) continue;
+        if (typeof content !== 'string') continue;
+        fs.writeFileSync(path.join(folder, name), content, 'utf8');
+      }
+      return fs.existsSync(path.join(folder, 'creds.json'));
+    } catch (error: any) {
+      this.logger.warn(`Failed to restore WhatsApp auth files from DB for ${businessId}: ${error?.message}`);
+      return false;
+    }
+  }
+
+  private async restorePairedSessions() {
+    let channels: any[] = [];
+    try {
+      channels = await this.prisma.channel.findMany({
+        where: {
+          type: ChannelType.WHATSAPP,
+          status: { not: ChannelStatus.DISCONNECTED },
+        },
+      });
+    } catch (error: any) {
+      this.logger.warn(`Could not query WhatsApp channels to restore: ${error?.message}`);
       return;
     }
 
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const businessId = entry.name;
-      const credsPath = path.join(sessionsRoot, businessId, 'creds.json');
-      if (!fs.existsSync(credsPath)) continue;
-
+    for (const channel of channels) {
+      const businessId = channel.businessId;
+      const credsPath = path.join(this.getSessionFolder(businessId), 'creds.json');
       try {
+        // On ephemeral hosts (e.g. Render Free), disk sessions vanish on redeploy.
+        // Restore auth files from TiDB backup if missing on disk.
+        if (!fs.existsSync(credsPath)) {
+          const savedCreds = (channel.credentials as Record<string, unknown>) || {};
+          const restored = this.restoreAuthFilesFromDb(
+            businessId,
+            savedCreds.authStateFiles as Record<string, unknown>,
+          );
+          if (restored) {
+            this.logger.log(`Restored WhatsApp auth files from database backup for business ${businessId}`);
+          } else {
+            this.logger.warn(
+              `No local session or DB backup found for business ${businessId}; marking WhatsApp DISCONNECTED so UI prompts re-scan.`,
+            );
+            await this.prisma.channel.update({
+              where: { id: channel.id },
+              data: { status: ChannelStatus.DISCONNECTED, qrCode: null },
+            });
+            this.realtimeGateway.emitChannelStatusChange(businessId, {
+              ...this.toPublicChannel(channel),
+              status: ChannelStatus.DISCONNECTED,
+              qrCode: null,
+            });
+            continue;
+          }
+        }
+
         const creds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
         if (!creds?.me) continue;
-
-        const channel = await this.prisma.channel.findFirst({
-          where: { businessId, type: ChannelType.WHATSAPP },
-        });
-        if (!channel || channel.status === ChannelStatus.DISCONNECTED) continue;
 
         this.logger.log(`Restoring paired WhatsApp session for business ${businessId}`);
         await this.createInstance(
@@ -282,10 +351,25 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
         this.getSessionFolder(businessId),
       );
 
+      let version: [number, number, number] | undefined;
+      try {
+        const latest = await fetchLatestBaileysVersion();
+        if (latest?.version) {
+          version = latest.version;
+          this.logger.log(`Using WhatsApp Web protocol version ${version.join('.')}`);
+        }
+      } catch (verErr: any) {
+        this.logger.warn(`Could not fetch latest Baileys version (${verErr?.message}); using default`);
+      }
+
       const socket = makeWASocket({
+        ...(version ? { version } : {}),
+        browser: Browsers.ubuntu('Chrome'),
         printQRInTerminal: false,
         auth: authState,
         logger: this.baileysLogger,
+        syncFullHistory: false,
+        connectTimeoutMs: 60_000,
       });
 
       this.setupSocketEvents(socket, businessId, saveCreds);
@@ -366,6 +450,7 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
           where: { businessId, type: ChannelType.WHATSAPP },
         });
         if (channel) {
+          const authStateFiles = this.snapshotAuthFiles(businessId);
           await this.prisma.channel.update({
             where: { id: channel.id },
             data: {
@@ -378,6 +463,7 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
                 ...(channel.credentials as Record<string, unknown> || {}),
                 pairedNumber: socket.authState.creds.me?.id,
                 platform: socket.authState.creds.platform,
+                ...(authStateFiles ? { authStateFiles } : {}),
               },
             },
           });
@@ -412,8 +498,16 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
           this.reconnectTimers.set(businessId, timer);
         } else {
           this.logger.log(
-            `WhatsApp logged out for business ${businessId}; not auto-reconnecting`,
+            `WhatsApp logged out for business ${businessId}; clearing auth folder and not auto-reconnecting`,
           );
+          try {
+            const folder = this.getSessionFolder(businessId);
+            if (fs.existsSync(folder)) {
+              fs.rmSync(folder, { recursive: true, force: true });
+            }
+          } catch {
+            // ignore cleanup errors
+          }
           const channel = await this.prisma.channel.findFirst({
             where: { businessId, type: ChannelType.WHATSAPP },
           });
@@ -444,10 +538,16 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
           where: { businessId, type: ChannelType.WHATSAPP },
         });
         if (channel) {
+          const authStateFiles = this.snapshotAuthFiles(businessId);
+          const existingCreds = (channel.credentials as Record<string, unknown>) || {};
           await this.prisma.channel.update({
             where: { id: channel.id },
             data: {
-              credentials: this.sanitizeCredentials(socket.authState.creds),
+              credentials: {
+                ...existingCreds,
+                ...this.sanitizeCredentials(socket.authState.creds),
+                ...(authStateFiles ? { authStateFiles } : {}),
+              },
               lastSyncAt: new Date(),
             },
           });
@@ -1422,6 +1522,15 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       session.qrCode = null;
       session.pairedNumber = null;
     }
+    this.sessions.delete(this.getSessionKey(businessId));
+    try {
+      const folder = this.getSessionFolder(businessId);
+      if (fs.existsSync(folder)) {
+        fs.rmSync(folder, { recursive: true, force: true });
+      }
+    } catch {
+      // ignore cleanup errors
+    }
 
     const channel = await this.prisma.channel.findFirst({
       where: { businessId, type: ChannelType.WHATSAPP },
@@ -1449,14 +1558,17 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       where: { businessId, type: ChannelType.WHATSAPP },
     });
 
+    const isOpen = session?.socket?.status === 'open';
     return {
-      connected: session?.socket?.status === 'open' || false,
-      pairedNumber:
-        session?.pairedNumber || channel?.externalAccountId || null,
-      status:
-        session?.socket?.status === 'open'
-          ? 'connected'
-          : channel?.status || 'disconnected',
+      connected: isOpen,
+      pairedNumber: isOpen
+        ? session?.pairedNumber || channel?.externalAccountId || null
+        : channel?.externalAccountId || null,
+      status: isOpen
+        ? 'connected'
+        : session?.isConnecting
+          ? 'connecting'
+          : 'disconnected',
       qrCode: session?.qrCode || null,
     };
   }
