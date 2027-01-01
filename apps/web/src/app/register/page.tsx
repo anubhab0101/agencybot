@@ -30,7 +30,7 @@ export default function RegisterPage() {
       });
       window.location.replace('/');
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not reach the AgencyBot API. Try again.');
+      setError(err instanceof ApiError ? err.message : 'Could not reach the BisbBot API. Try again.');
       setIsSubmitting(false);
     }
   };

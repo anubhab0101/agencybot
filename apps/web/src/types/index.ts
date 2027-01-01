@@ -13,6 +13,14 @@ export interface BusinessOperatingHours {
   closed: boolean;
 }
 
+export interface BusinessMediaAsset {
+  id: string;
+  title: string;
+  type: 'PDF' | 'IMAGE';
+  url: string;
+  fileName?: string;
+}
+
 export interface Business {
   id: string;
   name: string;
@@ -45,6 +53,7 @@ export interface Business {
     quotes: boolean;
     leadCapture: boolean;
   };
+  mediaCatalog?: BusinessMediaAsset[];
   channels: {
     whatsapp: {
       connected: boolean;

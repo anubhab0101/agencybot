@@ -162,7 +162,7 @@ export default function DashboardOverviewPage() {
               <Sparkles className="mr-1 h-3 w-3" /> Multi-Tenant AI
             </Badge>
           </h1>
-          <p className="mt-1 text-sm text-slate-400">Live business and conversation data from your AgencyBot workspace.</p>
+          <p className="mt-1 text-sm text-slate-400">Live business and conversation data from your BisbBot workspace.</p>
         </div>
 
         <div className="flex items-center gap-2.5">

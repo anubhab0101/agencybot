@@ -127,7 +127,7 @@ export default function SettingsPage() {
                   WhatsApp (Baileys Engine)
                 </div>
                 <p className="text-xs text-slate-400">
-                  Runs directly in AgencyBot with multi-tenant auth sessions, QR login, and phone pairing codes.
+                  Runs directly in BisbBot with multi-tenant auth sessions, QR login, and phone pairing codes.
                 </p>
               </div>
               <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1.5">

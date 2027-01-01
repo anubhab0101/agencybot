@@ -207,6 +207,7 @@ export const api = {
     const hasSettings =
       data.aiPersona !== undefined ||
       data.tools !== undefined ||
+      data.mediaCatalog !== undefined ||
       data.address !== undefined ||
       data.phone !== undefined ||
       data.email !== undefined ||
@@ -222,6 +223,7 @@ export const api = {
           ...(data.aiPersona?.supportedLanguages !== undefined ? { supportedLanguages: data.aiPersona.supportedLanguages } : {}),
           ...(data.aiPersona?.customInstructions !== undefined ? { customInstructions: data.aiPersona.customInstructions } : {}),
           ...(data.tools !== undefined ? { tools: data.tools } : {}),
+          ...(data.mediaCatalog !== undefined ? { mediaCatalog: data.mediaCatalog } : {}),
         }
       : undefined;
     return fetchJson<Business>(`/businesses/${encodeURIComponent(id)}`, {

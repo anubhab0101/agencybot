@@ -271,6 +271,29 @@ export const HUMAN_HANDOFF_TOOL: ToolDefinition = {
   },
 };
 
+export const SEND_MEDIA_ASSET_TOOL: ToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'send_media_asset',
+    description:
+      'Send a pre-approved PDF brochure, price list, catalog, or product image from the business media catalog to the customer on WhatsApp. Only use titles that appear in the business available media catalog.',
+    parameters: {
+      type: 'object',
+      properties: {
+        assetTitle: {
+          type: 'string',
+          description: 'Exact title or keyword of the PDF or image in the business media catalog (e.g. "Price List PDF", "Company Brochure").',
+        },
+        caption: {
+          type: 'string',
+          description: 'Optional short friendly caption to accompany the PDF or image.',
+        },
+      },
+      required: ['assetTitle'],
+    },
+  },
+};
+
 export const ALL_TOOLS: ToolDefinition[] = [
   APPOINTMENT_BOOKING_TOOL,
   CHECK_AVAILABILITY_TOOL,
@@ -278,5 +301,6 @@ export const ALL_TOOLS: ToolDefinition[] = [
   PRODUCT_LOOKUP_TOOL,
   PRICE_QUOTE_TOOL,
   LEAD_CAPTURE_TOOL,
+  SEND_MEDIA_ASSET_TOOL,
   HUMAN_HANDOFF_TOOL,
 ];

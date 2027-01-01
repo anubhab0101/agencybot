@@ -85,7 +85,7 @@ export default function ChannelsPage() {
           </CardHeader>
           <CardContent>
             <div className="text-xl font-bold text-white">Baileys Engine (In-App)</div>
-            <p className="text-xs text-slate-400 mt-1">Direct WhatsApp connection running inside AgencyBot.</p>
+            <p className="text-xs text-slate-400 mt-1">Direct WhatsApp connection running inside BisbBot.</p>
           </CardContent>
         </Card>
 

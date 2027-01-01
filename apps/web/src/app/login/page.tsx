@@ -21,7 +21,7 @@ export default function LoginPage() {
       await api.login(email.trim(), password);
       window.location.replace('/');
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not reach the AgencyBot API. Try again.');
+      setError(err instanceof ApiError ? err.message : 'Could not reach the BisbBot API. Try again.');
       setIsSubmitting(false);
     }
   };
@@ -34,7 +34,7 @@ export default function LoginPage() {
             <Bot className="h-6 w-6 text-slate-950" aria-hidden="true" />
           </div>
           <div>
-            <h1 className="text-xl font-bold text-white">AgencyBot</h1>
+            <h1 className="text-xl font-bold text-white">BisbBot</h1>
             <p className="text-sm text-slate-400">Sign in to your workspace</p>
           </div>
         </div>
@@ -83,7 +83,7 @@ export default function LoginPage() {
         </form>
 
         <p className="mt-6 text-center text-sm text-slate-400">
-          New to AgencyBot?{' '}
+          New to BisbBot?{' '}
           <Link href="/register" className="font-medium text-emerald-300 hover:text-emerald-200">
             Create an account
           </Link>

@@ -44,7 +44,7 @@ import {
   DialogFooter,
 } from '@/ui/Dialog';
 import { Alert } from '@/ui/Alert';
-import { BusinessOperatingHours, BusinessTone } from '@/types';
+import { BusinessMediaAsset, BusinessOperatingHours, BusinessTone } from '@/types';
 import { readSession } from '@/lib/session';
 import { BusinessDetailSkeleton } from '@/ui/Skeleton';
 
@@ -110,6 +110,10 @@ function BusinessDetailContent() {
     quotes: true,
     leadCapture: true,
   });
+  const [mediaCatalog, setMediaCatalog] = React.useState<BusinessMediaAsset[]>([]);
+  const [newAssetTitle, setNewAssetTitle] = React.useState('');
+  const [newAssetType, setNewAssetType] = React.useState<'PDF' | 'IMAGE'>('PDF');
+  const [newAssetUrl, setNewAssetUrl] = React.useState('');
 
   // Channels state
   const [isQrModalOpen, setIsQrModalOpen] = React.useState(false);
@@ -142,6 +146,7 @@ function BusinessDetailContent() {
       setCustomInstructions(business.aiPersona.customInstructions);
 
       setTools(business.tools);
+      setMediaCatalog(business.mediaCatalog || []);
     }
   }, [business]);
 
@@ -231,6 +236,7 @@ function BusinessDetailContent() {
           customInstructions,
         },
         tools,
+        mediaCatalog,
       });
       setSaveSuccess(true);
       window.setTimeout(() => setSaveSuccess(false), 3000);
@@ -989,6 +995,95 @@ If user exhibits extreme frustration, requests medical or legal guarantees, or m
                   }
                 />
               </div>
+            </CardContent>
+          </Card>
+
+          {/* Reusable PDF & Image Catalog for AI Auto-Send */}
+          <Card className="border-slate-800 bg-slate-900/60">
+            <CardHeader>
+              <CardTitle className="text-base flex items-center gap-2">
+                <FileText className="w-4 h-4 text-emerald-400" />
+                AI PDFs &amp; Images Catalog
+              </CardTitle>
+              <CardDescription>
+                Add public HTTPS links for brochures, price lists, PDFs, or product photos. The AI automatically sends them on WhatsApp when customers ask (click Save Configuration to persist).
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                <Input
+                  className="sm:col-span-4"
+                  placeholder="Title (e.g. Price List PDF)"
+                  value={newAssetTitle}
+                  onChange={(e) => setNewAssetTitle(e.target.value)}
+                />
+                <Select
+                  className="sm:col-span-2"
+                  value={newAssetType}
+                  onChange={(e) => setNewAssetType(e.target.value as 'PDF' | 'IMAGE')}
+                >
+                  <option value="PDF">PDF</option>
+                  <option value="IMAGE">Image</option>
+                </Select>
+                <Input
+                  className="sm:col-span-4"
+                  placeholder="https://... direct PDF or image URL"
+                  value={newAssetUrl}
+                  onChange={(e) => setNewAssetUrl(e.target.value)}
+                />
+                <Button
+                  type="button"
+                  variant="emerald"
+                  className="sm:col-span-2"
+                  onClick={() => {
+                    const title = newAssetTitle.trim();
+                    const url = newAssetUrl.trim();
+                    if (!title || !/^https:\/\//i.test(url)) return;
+                    setMediaCatalog((prev) => [
+                      ...prev,
+                      { id: `asset-${Date.now()}`, title, type: newAssetType, url },
+                    ]);
+                    setNewAssetTitle('');
+                    setNewAssetUrl('');
+                  }}
+                >
+                  Add
+                </Button>
+              </div>
+
+              {mediaCatalog.length === 0 ? (
+                <p className="text-slate-400">No PDFs or images added yet.</p>
+              ) : (
+                <div className="space-y-2">
+                  {mediaCatalog.map((asset) => (
+                    <div
+                      key={asset.id}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <Badge variant={asset.type === 'PDF' ? 'blue' : 'emerald'} size="sm">
+                            {asset.type}
+                          </Badge>
+                          <span className="font-semibold text-white truncate">{asset.title}</span>
+                        </div>
+                        <p className="text-[11px] text-slate-400 truncate mt-0.5">{asset.url}</p>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="text-rose-400 hover:text-rose-300 shrink-0"
+                        onClick={() =>
+                          setMediaCatalog((prev) => prev.filter((item) => item.id !== asset.id))
+                        }
+                      >
+                        Remove
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </CardContent>
           </Card>
         </TabsContent>

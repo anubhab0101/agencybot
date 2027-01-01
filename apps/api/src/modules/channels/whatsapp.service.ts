@@ -1317,6 +1317,77 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     return digits || null;
   }
 
+  isConnected(businessId: string): boolean {
+    const session = this.sessions.get(this.getSessionKey(businessId));
+    return session?.socket?.status === 'open';
+  }
+
+  async getMasterBusinessId(): Promise<string | null> {
+    const configuredId = this.configService.get<string>('MASTER_NOTIFICATION_BUSINESS_ID')?.trim();
+    if (configuredId) return configuredId;
+
+    const targetName = (
+      this.configService.get<string>('MASTER_NOTIFICATION_BUSINESS_NAME') || 'ASAYLESTECH'
+    )
+      .trim()
+      .toLowerCase();
+
+    const businesses = await this.prisma.business.findMany({
+      select: { id: true, name: true, slug: true },
+    });
+    const exact = businesses.find(
+      (b) =>
+        b.name.trim().toLowerCase() === targetName ||
+        b.slug.trim().toLowerCase() === targetName,
+    );
+    if (exact) return exact.id;
+
+    const partial = businesses.find((b) =>
+      b.name.trim().toLowerCase().includes(targetName),
+    );
+    return partial?.id || null;
+  }
+
+  /**
+   * Sends an owner notification WhatsApp message from the master ASAYLESTECH
+   * Baileys session when connected; falls back to the client business's own
+   * connected WhatsApp session otherwise.
+   */
+  async sendWithMasterFallback(
+    clientBusinessId: string,
+    targetNumber: string,
+    text: string,
+  ): Promise<{
+    success: boolean;
+    messageId?: string;
+    usedSender: 'ASAYLESTECH' | 'BUSINESS_FALLBACK';
+    senderBusinessId: string;
+    timestamp: Date;
+  }> {
+    const masterBusinessId = await this.getMasterBusinessId();
+    if (masterBusinessId && this.isConnected(masterBusinessId)) {
+      const result = await this.sendText(masterBusinessId, targetNumber, text);
+      return {
+        ...result,
+        usedSender: 'ASAYLESTECH',
+        senderBusinessId: masterBusinessId,
+      };
+    }
+
+    if (this.isConnected(clientBusinessId)) {
+      const result = await this.sendText(clientBusinessId, targetNumber, text);
+      return {
+        ...result,
+        usedSender: 'BUSINESS_FALLBACK',
+        senderBusinessId: clientBusinessId,
+      };
+    }
+
+    throw new ServiceUnavailableException(
+      'Neither ASAYLESTECH master WhatsApp nor the client business WhatsApp is connected.',
+    );
+  }
+
   async sendPresence(
     businessId: string,
     number: string,

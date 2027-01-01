@@ -78,7 +78,7 @@ export function Sidebar({ className }: { className?: string }) {
           </div>
           <div className="flex flex-col">
             <div className="flex items-center gap-1.5 font-bold text-white tracking-wide text-base">
-              AgencyBot
+              BisbBot
               <span className="text-[10px] uppercase font-bold tracking-wider px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
                 Admin
               </span>

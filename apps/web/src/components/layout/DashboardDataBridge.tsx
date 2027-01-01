@@ -50,7 +50,7 @@ export function DashboardDataBridge({ children }: { children: React.ReactNode })
         setDataLoadState('businesses', { status: 'ready' });
       } catch (error) {
         if (cancelled) return;
-        console.error('Could not load AgencyBot businesses', error);
+        console.error('Could not load BisbBot businesses', error);
         setDataLoadState('businesses', {
           status: 'error',
           error: error instanceof Error ? error.message : 'Could not load businesses.',

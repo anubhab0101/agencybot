@@ -318,13 +318,14 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       product_lookup: ['product_lookup'],
       price_quote: ['price_quote', 'get_service_quote'],
       lead_capture: ['lead_capture', 'capture_lead'],
+      send_media_asset: ['send_media_asset'],
       human_handoff: ['human_handoff'],
     };
     const enabledTools = business.agentConfig?.enableFunctionCalling === false
       ? []
       : ALL_TOOLS.filter((tool) => {
           const name = tool.function.name;
-          if (name === 'human_handoff') return true;
+          if (name === 'human_handoff' || name === 'send_media_asset') return true;
 
           const settingsKey = toolSettingByName[name];
           const businessToggle = settingsKey ? businessSettings.tools?.[settingsKey] : undefined;
@@ -338,6 +339,18 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
     const hasPriorAiReply = recentMessages.some(
       (msg) => msg.senderType === 'BOT' || msg.senderType === 'AI',
     );
+
+    const mediaCatalog = Array.isArray(businessSettings.mediaCatalog)
+      ? businessSettings.mediaCatalog.filter(
+          (item: any) => item && typeof item.title === 'string' && typeof item.url === 'string',
+        )
+      : [];
+    const mediaCatalogInstruction =
+      mediaCatalog.length > 0
+        ? `\n\nAVAILABLE PDFs & IMAGES (use the send_media_asset tool when a customer asks for a brochure, catalog, price list, PDF, or product photo):\n${mediaCatalog
+            .map((item: any) => `- "${item.title}" (${String(item.type || 'PDF').toUpperCase()})`)
+            .join('\n')}`
+        : '';
 
     const systemPrompt = buildDynamicSystemPrompt(
       {
@@ -361,7 +374,7 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
           : undefined,
         fallbackMessage: profile?.fallbackMessage || undefined,
         customInstructions:
-          businessSettings.customInstructions || profile?.aiInstructions || business.agentConfig?.systemPrompt || '',
+          `${businessSettings.customInstructions || profile?.aiInstructions || business.agentConfig?.systemPrompt || ''}${mediaCatalogInstruction}`.trim(),
       },
       enabledTools,
       {
@@ -403,6 +416,15 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
     // STEP 3: Call Nemotron with tools & handle tool calling loop
     // =========================================================================
     let finalReplyText = '';
+    let customerAppointmentCardText: string | null = null;
+    const pendingMediaAssets: Array<{
+      type: 'PDF' | 'IMAGE';
+      title: string;
+      url: string;
+      fileName: string;
+      mimeType: string;
+      caption?: string;
+    }> = [];
 
     try {
       if (message.channelType === 'WHATSAPP') {
@@ -504,15 +526,38 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
           }
 
           if (toolCall.function.name === 'appointment_booking' && executionResult.success) {
+            customerAppointmentCardText = this.buildCustomerAppointmentCard({
+              businessName: business.name,
+              businessPhone: String(profileContact.phone || businessSettings.phone || ''),
+              timezone: business.timezone || 'Asia/Kolkata',
+              args: parsedArgs,
+              customerFallbackName: conversation.contact?.name || message.senderName || 'Valued Customer',
+              resultData: executionResult.data,
+            });
             void this.notifyBusinessOfAppointment({
               businessId,
               businessName: business.name,
               savedPhone: String(profileContact.phone || businessSettings.phone || ''),
+              timezone: business.timezone || 'Asia/Kolkata',
               args: parsedArgs,
               customerFallbackPhone: conversation.contact?.phone || message.senderExternalId,
               customerFallbackName: conversation.contact?.name || message.senderName || 'Customer',
               resultData: executionResult.data,
             });
+          }
+
+          if (toolCall.function.name === 'send_media_asset' && executionResult.success) {
+            const mediaData = (executionResult.data || {}) as Record<string, any>;
+            if (mediaData.url && mediaData.type) {
+              pendingMediaAssets.push({
+                type: String(mediaData.type).toUpperCase() === 'IMAGE' ? 'IMAGE' : 'PDF',
+                title: String(mediaData.title || 'Attachment'),
+                url: String(mediaData.url),
+                fileName: String(mediaData.fileName || 'document.pdf'),
+                mimeType: String(mediaData.mimeType || 'application/pdf'),
+                caption: mediaData.caption ? String(mediaData.caption) : undefined,
+              });
+            }
           }
 
           // Append tool execution response
@@ -656,6 +701,31 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       finalReplyText
     );
 
+    // Send stylish Appointment Confirmation Card directly to the customer (preserving WhatsApp formatting).
+    if (customerAppointmentCardText) {
+      await this.sendOutboundCard(
+        businessId,
+        conversationId,
+        channelId,
+        message,
+        customerAppointmentCardText,
+        'appointment_card',
+      );
+    }
+
+    // Dispatch any pre-approved PDF / Image requested via send_media_asset tool.
+    if (pendingMediaAssets.length > 0 && message.channelType === 'WHATSAPP') {
+      for (const asset of pendingMediaAssets) {
+        await this.sendOutboundMediaAsset(
+          businessId,
+          conversationId,
+          channelId,
+          message,
+          asset,
+        );
+      }
+    }
+
     return {
       success: true,
       conversationId,
@@ -688,6 +758,86 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
     return rawDigits;
   }
 
+  private formatAppointmentDateTime(rawDate: unknown, timezone: string): {
+    dateLabel: string;
+    timeLabel: string;
+  } {
+    if (!rawDate) {
+      return { dateLabel: 'To be confirmed', timeLabel: 'To be confirmed' };
+    }
+    const parsed = new Date(String(rawDate));
+    if (Number.isNaN(parsed.getTime())) {
+      return { dateLabel: String(rawDate), timeLabel: 'To be confirmed' };
+    }
+    const tz = timezone && timezone.toUpperCase() !== 'UTC' ? timezone : 'Asia/Kolkata';
+    try {
+      const dateLabel = new Intl.DateTimeFormat('en-IN', {
+        timeZone: tz,
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      }).format(parsed);
+      const timeLabel = new Intl.DateTimeFormat('en-IN', {
+        timeZone: tz,
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+        timeZoneName: 'short',
+      }).format(parsed);
+      return { dateLabel, timeLabel };
+    } catch {
+      return {
+        dateLabel: parsed.toISOString().slice(0, 10),
+        timeLabel: `${parsed.toISOString().slice(11, 16)} UTC`,
+      };
+    }
+  }
+
+  private formatShortBookingRef(rawId: unknown): string {
+    const id = String(rawId || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+    return id ? `#${id.slice(0, 8)}` : '#CONFIRMED';
+  }
+
+  private buildCustomerAppointmentCard(params: {
+    businessName: string;
+    businessPhone: string;
+    timezone: string;
+    args: Record<string, any>;
+    customerFallbackName: string;
+    resultData?: unknown;
+  }): string {
+    const data = (params.resultData || {}) as Record<string, any>;
+    const customerName = params.args.customerName || params.customerFallbackName;
+    const service = params.args.serviceName || params.args.service || 'Consultation';
+    const { dateLabel, timeLabel } = this.formatAppointmentDateTime(
+      data.startTime || params.args.startTime,
+      params.timezone,
+    );
+    const shortRef = this.formatShortBookingRef(data.appointmentId || data.id);
+    const contactLine = params.businessPhone ? `📍 *Contact:* ${params.businessPhone}` : '';
+
+    return [
+      '╭────────────────────────────╮',
+      '│  ✅ *APPOINTMENT CONFIRMED*  │',
+      '╰────────────────────────────╯',
+      '',
+      `Hi *${customerName}*! 🙌`,
+      `Your appointment with *${params.businessName}* is booked.`,
+      '',
+      `🔖 *Booking ID:* \`${shortRef}\``,
+      `🛠️ *Service:* ${service}`,
+      `📅 *Date:* ${dateLabel}`,
+      `⏰ *Time:* ${timeLabel}`,
+      contactLine,
+      '',
+      '_Need to reschedule or cancel? Just reply here!_',
+      `✨ _Thank you for choosing ${params.businessName}_`,
+    ]
+      .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+      .join('\n')
+      .trim();
+  }
+
   private async notifyBusinessOfHumanHandoff(params: {
     businessId: string;
     businessName: string;
@@ -710,22 +860,38 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       }
 
       const alertText = [
-        `Human Takeover Needed - ${params.businessName}`,
-        `Customer: ${params.customerName}`,
-        `Phone: ${params.customerPhone}`,
-        `Reason: ${params.reason}`,
-        `Last msg: ${params.latestMessage.slice(0, 300)}`,
-        `Please reply directly to this customer.`,
+        '╭────────────────────────────╮',
+        '│  🚨 *HUMAN SUPPORT NEEDED*   │',
+        '╰────────────────────────────╯',
+        '',
+        `🏢 *Business:* ${params.businessName}`,
+        `👤 *Customer:* ${params.customerName}`,
+        `📞 *Phone:* ${params.customerPhone}`,
+        `💬 *Reason:* ${params.reason}`,
+        `📩 *Last Msg:* "${params.latestMessage.slice(0, 260)}"`,
+        '',
+        '━━━━━━━━━━━━━━━━━━━━━━',
+        '⏸️ _AI paused for this chat. Please reply directly._',
+        '⚡ _Powered by BisbBot • ASAYLES_',
       ].join('\n');
 
-      await this.whatsAppService.sendText(params.businessId, targetDigits, alertText);
+      const sent = await this.whatsAppService.sendWithMasterFallback(
+        params.businessId,
+        targetDigits,
+        alertText,
+      );
       this.logger.log(
-        `Sent human handoff WhatsApp alert to business number ${targetDigits} (${params.businessName})`,
+        `Sent human handoff card via ${sent.usedSender} to ${targetDigits} (${params.businessName})`,
       );
     } catch (err: any) {
-      this.logger.warn(
+      this.logger.error(
         `Could not notify business phone about human handoff (${err?.message})`,
       );
+      this.realtimeGateway.emitHumanTakeoverAlert(params.businessId, {
+        urgency: 'HIGH',
+        reason: 'Owner WhatsApp notification failed',
+        message: err?.message || 'Could not deliver human handoff alert on WhatsApp.',
+      });
     }
   }
 
@@ -733,6 +899,7 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
     businessId: string;
     businessName: string;
     savedPhone: string;
+    timezone: string;
     args: Record<string, any>;
     customerFallbackPhone: string;
     customerFallbackName: string;
@@ -754,28 +921,161 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       const customerName = params.args.customerName || params.customerFallbackName;
       const customerPhone = params.args.customerPhone || params.customerFallbackPhone;
       const service = params.args.serviceName || params.args.service || 'Consultation';
-      const when = params.args.startTime || 'To be confirmed';
-      const notes = params.args.notes ? `\nNotes: ${params.args.notes}` : '';
-      const apptId = data.appointmentId || data.id || '';
+      const { dateLabel, timeLabel } = this.formatAppointmentDateTime(
+        data.startTime || params.args.startTime,
+        params.timezone,
+      );
+      const shortRef = this.formatShortBookingRef(data.appointmentId || data.id);
+      const notesLine = params.args.notes ? `📝 *Notes:* ${params.args.notes}` : '';
 
       const alertText = [
-        `New Appointment Booked - ${params.businessName}`,
-        `Customer: ${customerName}`,
-        `Phone: ${customerPhone}`,
-        `Service: ${service}`,
-        `Time: ${when}`,
-        apptId ? `Ref: ${apptId}` : '',
+        '╭────────────────────────────╮',
+        '│  ✨ *NEW BOOKING CONFIRMED*  │',
+        '╰────────────────────────────╯',
+        '',
+        `🏢 *Business:* ${params.businessName}`,
+        `🔖 *Booking ID:* \`${shortRef}\``,
+        '━━━━━━━━━━━━━━━━━━━━━━',
+        '',
+        `👤 *Client:* ${customerName}`,
+        `📞 *Phone:* ${customerPhone}`,
+        `🛠️ *Service:* ${service}`,
+        `📅 *Date:* ${dateLabel}`,
+        `⏰ *Time:* ${timeLabel}`,
+        notesLine,
+        '',
+        '━━━━━━━━━━━━━━━━━━━━━━',
+        '⚡ _Powered by BisbBot • ASAYLES_',
       ]
-        .filter(Boolean)
-        .join('\n') + notes;
+        .filter((line) => line !== '')
+        .join('\n');
 
-      await this.whatsAppService.sendText(params.businessId, targetDigits, alertText);
+      const sent = await this.whatsAppService.sendWithMasterFallback(
+        params.businessId,
+        targetDigits,
+        alertText,
+      );
       this.logger.log(
-        `Sent appointment booking notification to business number ${targetDigits} (${params.businessName})`,
+        `Sent appointment booking card via ${sent.usedSender} to ${targetDigits} (${params.businessName})`,
+      );
+    } catch (err: any) {
+      this.logger.error(
+        `Could not notify business phone about appointment (${err?.message})`,
+      );
+      this.realtimeGateway.emitHumanTakeoverAlert(params.businessId, {
+        urgency: 'MEDIUM',
+        reason: 'Appointment owner alert failed',
+        message: err?.message || 'Could not deliver appointment booking alert on WhatsApp.',
+      });
+    }
+  }
+
+  private async sendOutboundCard(
+    businessId: string,
+    conversationId: string,
+    channelId: string,
+    inboundMsg: NormalizedMessage,
+    cardText: string,
+    tag: string,
+  ) {
+    try {
+      const outboundKey = `bisbbot:${tag}:${inboundMsg.externalId}`;
+      const existing = await this.prisma.message.findFirst({
+        where: { businessId, externalMessageId: outboundKey },
+      });
+      if (existing) return existing;
+
+      const saved = await this.prisma.message.create({
+        data: {
+          businessId,
+          conversationId,
+          externalMessageId: outboundKey,
+          senderType: 'BOT',
+          content: cardText,
+          direction: 'OUTBOUND',
+          status: 'PENDING',
+          metadata: { channelType: inboundMsg.channelType, cardTag: tag },
+        },
+      });
+
+      if (inboundMsg.channelType === 'WHATSAPP') {
+        await this.whatsAppService.sendText(businessId, inboundMsg.senderExternalId, cardText);
+      } else if (inboundMsg.channelType === 'INSTAGRAM') {
+        const channel = await this.prisma.channel.findUnique({ where: { id: channelId } });
+        const accessToken = (channel?.credentials as any)?.accessToken;
+        await this.instagramApi.sendText(inboundMsg.senderExternalId, cardText, accessToken);
+      }
+
+      const delivered = await this.prisma.message.update({
+        where: { id: saved.id },
+        data: { status: MessageStatus.SENT },
+      });
+      this.realtimeGateway.emitNewMessage(businessId, conversationId, delivered);
+      return delivered;
+    } catch (err: any) {
+      this.logger.warn(`Failed to send ${tag} to customer: ${err?.message}`);
+      return null;
+    }
+  }
+
+  private async sendOutboundMediaAsset(
+    businessId: string,
+    conversationId: string,
+    _channelId: string,
+    inboundMsg: NormalizedMessage,
+    asset: {
+      type: 'PDF' | 'IMAGE';
+      title: string;
+      url: string;
+      fileName: string;
+      mimeType: string;
+      caption?: string;
+    },
+  ) {
+    try {
+      const outboundKey = `bisbbot:media:${inboundMsg.externalId}:${asset.fileName}`.slice(0, 180);
+      const saved = await this.prisma.message.create({
+        data: {
+          businessId,
+          conversationId,
+          externalMessageId: outboundKey,
+          senderType: 'BOT',
+          content: asset.caption || asset.title,
+          mediaUrl: asset.url,
+          mediaType: asset.type === 'PDF' ? 'document' : 'image',
+          direction: 'OUTBOUND',
+          status: 'PENDING',
+          metadata: { channelType: 'WHATSAPP', fileName: asset.fileName },
+        },
+      });
+
+      if (asset.type === 'PDF') {
+        await this.whatsAppService.sendDocument(businessId, inboundMsg.senderExternalId, {
+          documentUrl: asset.url,
+          fileName: asset.fileName,
+          mimetype: asset.mimeType,
+          caption: asset.caption || asset.title,
+        });
+      } else {
+        await this.whatsAppService.sendMedia(
+          businessId,
+          inboundMsg.senderExternalId,
+          asset.url,
+          asset.caption || asset.title,
+        );
+      }
+
+      const delivered = await this.prisma.message.update({
+        where: { id: saved.id },
+        data: { status: MessageStatus.SENT },
+      });
+      this.realtimeGateway.emitNewMessage(businessId, conversationId, delivered);
+      this.logger.log(
+        `Sent ${asset.type} "${asset.title}" to ${inboundMsg.senderExternalId} (business=${businessId})`,
       );
     } catch (err: any) {
       this.logger.warn(
-        `Could not notify business phone about appointment (${err?.message})`,
+        `Failed to send media asset "${asset.title}" (${err?.message})`,
       );
     }
   }

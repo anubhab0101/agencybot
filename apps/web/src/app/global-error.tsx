@@ -31,7 +31,7 @@ export default function GlobalError({
             className="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold text-xs transition-colors"
           >
             <RefreshCw className="w-3.5 h-3.5 mr-1.5" />
-            Reload AgencyBot
+            Reload BisbBot
           </button>
         </div>
       </body>

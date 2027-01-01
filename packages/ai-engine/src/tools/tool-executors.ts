@@ -42,13 +42,15 @@ export class ToolExecutor {
           return await this.executePriceQuote(args, context);
         case 'lead_capture':
           return await this.executeLeadCapture(args, context);
+        case 'send_media_asset':
+          return await this.executeSendMediaAsset(args, context);
         case 'human_handoff':
           return await this.executeHumanHandoff(args, context);
         default:
           return {
             toolName,
             success: false,
-            message: `Unknown tool name: "${toolName}". Available tools: appointment_booking, check_availability, order_placement, product_lookup, price_quote, lead_capture, human_handoff.`,
+            message: `Unknown tool name: "${toolName}". Available tools: appointment_booking, check_availability, order_placement, product_lookup, price_quote, lead_capture, send_media_asset, human_handoff.`,
           };
       }
     } catch (error) {
@@ -882,6 +884,101 @@ export class ToolExecutor {
       },
       message:
         'A human agent or manager has been notified and will take over this conversation shortly. Automated AI replies are now paused.',
+    };
+  }
+
+  /**
+   * 8. Send a pre-approved PDF or Image from business.settings.mediaCatalog
+   */
+  private async executeSendMediaAsset(
+    args: Record<string, any>,
+    context: ToolExecutionContext,
+  ): Promise<ToolExecutionResult> {
+    const requestedTitle =
+      typeof args.assetTitle === 'string' ? args.assetTitle.trim() : '';
+    const caption =
+      typeof args.caption === 'string' ? args.caption.trim() : undefined;
+
+    if (!requestedTitle) {
+      return {
+        toolName: 'send_media_asset',
+        success: false,
+        message: 'assetTitle is required to look up the PDF or image.',
+      };
+    }
+
+    if (!context.db?.business?.findUnique) {
+      return {
+        toolName: 'send_media_asset',
+        success: false,
+        message: 'Business media catalog storage is unavailable.',
+      };
+    }
+
+    const business = await context.db.business.findUnique({
+      where: { id: context.businessId },
+      select: { settings: true },
+    });
+    const settings = (business?.settings as Record<string, any>) || {};
+    const catalog = Array.isArray(settings.mediaCatalog)
+      ? settings.mediaCatalog
+      : [];
+
+    if (catalog.length === 0) {
+      return {
+        toolName: 'send_media_asset',
+        success: false,
+        message: 'No PDFs or images are configured in the business media catalog yet.',
+      };
+    }
+
+    const q = requestedTitle.toLowerCase();
+    const match =
+      catalog.find(
+        (item: any) =>
+          typeof item?.title === 'string' &&
+          item.title.trim().toLowerCase() === q,
+      ) ||
+      catalog.find(
+        (item: any) =>
+          typeof item?.title === 'string' &&
+          (item.title.trim().toLowerCase().includes(q) ||
+            q.includes(item.title.trim().toLowerCase())),
+      );
+
+    if (!match || typeof match.url !== 'string' || !/^https:\/\//i.test(match.url.trim())) {
+      return {
+        toolName: 'send_media_asset',
+        success: false,
+        message: `No matching pre-approved HTTPS PDF/image found for "${requestedTitle}". Available items: ${catalog
+          .map((item: any) => item?.title)
+          .filter(Boolean)
+          .join(', ')}.`,
+      };
+    }
+
+    const assetType: 'PDF' | 'IMAGE' =
+      String(match.type || '').toUpperCase() === 'IMAGE' ? 'IMAGE' : 'PDF';
+    const url = match.url.trim();
+    const title = String(match.title || requestedTitle).trim();
+    const fileName =
+      typeof match.fileName === 'string' && match.fileName.trim()
+        ? match.fileName.trim()
+        : `${title.replace(/[^a-zA-Z0-9._-]+/g, '_')}.${assetType === 'PDF' ? 'pdf' : 'jpg'}`;
+    const mimeType = assetType === 'PDF' ? 'application/pdf' : 'image/jpeg';
+
+    return {
+      toolName: 'send_media_asset',
+      success: true,
+      data: {
+        type: assetType,
+        title,
+        url,
+        fileName,
+        mimeType,
+        caption: caption || title,
+      },
+      message: `Prepared ${assetType} "${title}" for delivery to the customer.`,
     };
   }
 }

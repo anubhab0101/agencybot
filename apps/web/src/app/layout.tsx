@@ -3,7 +3,7 @@ import './globals.css';
 import { Providers } from './providers';
 
 export const metadata: Metadata = {
-  title: 'AgencyBot Admin | Multi-Tenant AI Agent Platform',
+  title: 'BisbBot Admin | Multi-Tenant AI Agent Platform',
   description: 'Manage WhatsApp and Instagram AI customer agents, live human takeovers, and knowledge bases for multiple client businesses.',
 };
 

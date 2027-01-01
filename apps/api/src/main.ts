@@ -143,7 +143,7 @@ async function bootstrap() {
 
   // Explicitly listen on 0.0.0.0 for containerized / Railway ingress routing
   await app.listen(port, '0.0.0.0');
-  logger.log(`🚀 AgencyBot API server running on: http://0.0.0.0:${port}/api`);
+  logger.log(`🚀 BisbBot API server running on: http://0.0.0.0:${port}/api`);
   logger.log(`🩺 Health check accessible at: http://0.0.0.0:${port}/health`);
   logger.log(`🛡️  Security layer active: Argon2id, JWT validation, Multi-tenant middleware, Distributed Throttler`);
 }

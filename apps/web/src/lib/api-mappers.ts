@@ -51,6 +51,17 @@ export function mapBusiness(raw: any): Business {
       quotes: Boolean(storedTools.quotes),
       leadCapture: Boolean(storedTools.leadCapture),
     },
+    mediaCatalog: Array.isArray(settings.mediaCatalog)
+      ? settings.mediaCatalog
+          .filter((item: any) => item && typeof item.title === 'string' && typeof item.url === 'string')
+          .map((item: any, idx: number) => ({
+            id: String(item.id || `asset-${idx}`),
+            title: String(item.title),
+            type: (String(item.type || '').toUpperCase() === 'IMAGE' ? 'IMAGE' : 'PDF') as 'PDF' | 'IMAGE',
+            url: String(item.url),
+            fileName: item.fileName ? String(item.fileName) : undefined,
+          }))
+      : [],
     channels: {
       whatsapp: {
         id: whatsapp?.id,
