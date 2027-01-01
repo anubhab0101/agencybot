@@ -1480,42 +1480,68 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     expectedKind: 'image' | 'document',
   ): Promise<{ buffer: Buffer; mimetype: string }> {
     const normalizedUrl = this.normalizeDirectMediaUrl(rawUrl);
-    const response = await fetch(normalizedUrl, {
-      method: 'GET',
-      redirect: 'follow',
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; BisbBot/1.0)',
-      },
-      signal: AbortSignal.timeout(15_000),
-    });
+    const fetchOnce = async (url: string) =>
+      fetch(url, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; BisbBot/1.0)',
+        },
+        signal: AbortSignal.timeout(15_000),
+      });
 
+    let response = await fetchOnce(normalizedUrl);
     if (!response.ok) {
       throw new ServiceUnavailableException(
-        `Could not download media (HTTP ${response.status}) from provided URL.`,
+        `Could not download media (HTTP ${response.status}) from ${normalizedUrl}`,
       );
     }
 
-    const contentType = (response.headers.get('content-type') || '')
+    let contentType = (response.headers.get('content-type') || '')
       .split(';')[0]!
       .trim()
       .toLowerCase();
-    const arrayBuffer = await response.arrayBuffer();
-    if (arrayBuffer.byteLength === 0) {
-      throw new BadRequestException('Downloaded media file is empty.');
+    let buffer = Buffer.from(await response.arrayBuffer());
+    let head = buffer.subarray(0, 128).toString('utf8').trimStart().toLowerCase();
+
+    // Handle Google Drive virus-scan / confirmation HTML interstitial automatically.
+    if (
+      normalizedUrl.includes('drive.google.com') &&
+      (contentType.includes('text/html') || head.startsWith('<!doctype html') || head.startsWith('<html'))
+    ) {
+      const html = buffer.toString('utf8');
+      const idMatch = normalizedUrl.match(/[?&]id=([^&#]+)/i);
+      const uuidMatch = html.match(/name="uuid"\s+value="([^"]+)"/i);
+      if (idMatch?.[1]) {
+        const confirmUrl = uuidMatch?.[1]
+          ? `https://drive.usercontent.google.com/download?id=${idMatch[1]}&export=download&confirm=t&uuid=${uuidMatch[1]}`
+          : `https://drive.usercontent.google.com/download?id=${idMatch[1]}&export=download&confirm=t`;
+        response = await fetchOnce(confirmUrl);
+        if (response.ok) {
+          contentType = (response.headers.get('content-type') || '')
+            .split(';')[0]!
+            .trim()
+            .toLowerCase();
+          buffer = Buffer.from(await response.arrayBuffer());
+          head = buffer.subarray(0, 128).toString('utf8').trimStart().toLowerCase();
+        }
+      }
     }
-    if (arrayBuffer.byteLength > 20 * 1024 * 1024) {
+
+    if (buffer.length === 0) {
+      throw new BadRequestException(`Downloaded media file is empty (${normalizedUrl}).`);
+    }
+    if (buffer.length > 20 * 1024 * 1024) {
       throw new BadRequestException('Media file exceeds the 20 MB WhatsApp limit.');
     }
 
-    const buffer = Buffer.from(arrayBuffer);
-    const head = buffer.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
     if (
       contentType.includes('text/html') ||
       head.startsWith('<!doctype html') ||
       head.startsWith('<html')
     ) {
       throw new BadRequestException(
-        'The URL returned an HTML webpage instead of a direct PDF/image file. Use a direct download link (public Drive/CDN URL).',
+        `URL returned an HTML webpage instead of a direct ${expectedKind} file (${normalizedUrl}). Make sure the link is a public direct-download URL.`,
       );
     }
 
