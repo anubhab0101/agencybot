@@ -322,11 +322,40 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       send_media_asset: ['send_media_asset'],
       human_handoff: ['human_handoff'],
     };
+    const mediaCatalog = Array.isArray(businessSettings.mediaCatalog)
+      ? businessSettings.mediaCatalog.filter(
+          (item: any) => item && typeof item.title === 'string' && typeof item.url === 'string',
+        )
+      : [];
+
+    // Inspect ONLY the customer's actual typed text (never system image analysis markers).
+    const rawCustomerTypedText = (message.text || '').trim();
+    const isMediaPlaceholder =
+      !rawCustomerTypedText ||
+      /^\[(IMAGE|VIDEO|AUDIO|DOCUMENT|TEXT|Customer sent a sticker)\]$/i.test(rawCustomerTypedText);
+    const wantsImageByText =
+      !isMediaPlaceholder &&
+      /\b(image|images|iamge|imge|imgae|img|imgs|photo|photos|phto|pic|pics|picture|sample|design|gallery|tasveer|snap)\b/i.test(rawCustomerTypedText);
+    const wantsPdfByText =
+      !isMediaPlaceholder &&
+      /\b(pdf|pfd|brochure|brocher|broucher|catalog|catalogue|catlog|catlogue|price\s*list|rate\s*list|menu|deck|doc|document)\b/i.test(rawCustomerTypedText);
+    const customerExplicitlyAsksForMedia =
+      (wantsImageByText || wantsPdfByText) &&
+      (message.contentType !== 'IMAGE' || /\b(bhejo|send|share|chahiye|de do|dedo|dikhao)\b/i.test(rawCustomerTypedText));
+
+    // When a customer SENDS a photo without asking for our files, completely disable
+    // send_media_asset and omit catalog titles so the AI never hallucinates them back!
+    const allowMediaCatalogThisTurn =
+      mediaCatalog.length > 0 &&
+      message.channelType === 'WHATSAPP' &&
+      (message.contentType !== 'IMAGE' || customerExplicitlyAsksForMedia);
+
     const enabledTools = business.agentConfig?.enableFunctionCalling === false
       ? []
       : ALL_TOOLS.filter((tool) => {
           const name = tool.function.name;
-          if (name === 'human_handoff' || name === 'send_media_asset') return true;
+          if (name === 'human_handoff') return true;
+          if (name === 'send_media_asset') return allowMediaCatalogThisTurn;
 
           const settingsKey = toolSettingByName[name];
           const businessToggle = settingsKey ? businessSettings.tools?.[settingsKey] : undefined;
@@ -341,17 +370,11 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       (msg) => msg.senderType === 'BOT' || msg.senderType === 'AI',
     );
 
-    const mediaCatalog = Array.isArray(businessSettings.mediaCatalog)
-      ? businessSettings.mediaCatalog.filter(
-          (item: any) => item && typeof item.title === 'string' && typeof item.url === 'string',
-        )
-      : [];
-    const mediaCatalogInstruction =
-      mediaCatalog.length > 0
-        ? `\n\nAVAILABLE PDFs & IMAGES (DIRECT SEND — DO NOT ASK PERMISSION, DO NOT PASTE RAW LINKS!):\nWhenever customer intent asks for a brochure, pdf, catalog, price list, rate card, sample, photo, pic, image, or "details bhejo / dikhao", IMMEDIATELY call \`send_media_asset\` without asking "PDF bheju ya image link?".\n${mediaCatalog
-            .map((item: any) => `- "${item.title}" (${String(item.type || 'PDF').toUpperCase()})`)
-            .join('\n')}`
-        : '';
+    const mediaCatalogInstruction = allowMediaCatalogThisTurn
+      ? `\n\nAVAILABLE PDFs & IMAGES (DIRECT SEND — DO NOT ASK PERMISSION, DO NOT WRITE FILE NAMES OR "SENDING..." TEXT):\nWhenever customer asks for a brochure, pdf, catalog, price list, photo, or image, call \`send_media_asset\` directly. Do NOT output catalog titles like "${mediaCatalog[0]?.title || ''}" as text.\n${mediaCatalog
+          .map((item: any) => `- "${item.title}" (${String(item.type || 'PDF').toUpperCase()})`)
+          .join('\n')}`
+      : '';
 
     // Analyze customer's real texting style from recent inbound messages (zero latency)
     const customerInboundTexts = recentMessages
@@ -724,13 +747,91 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       return { skipped: true, reason: 'Human takeover activated while AI was processing' };
     }
 
-    await this.sendOutboundResponse(
-      businessId,
-      conversationId,
-      channelId,
-      message,
-      finalReplyText
-    );
+    // Deterministic intent safety net: check ONLY the customer's actual typed text
+    // (NOT system placeholders like "[Customer attached an image...]" or "[IMAGE]").
+    if (
+      pendingMediaAssets.length === 0 &&
+      allowMediaCatalogThisTurn &&
+      customerExplicitlyAsksForMedia
+    ) {
+      const matched = mediaCatalog
+        .filter((item: any) => {
+          const isImg = String(item.type || '').toUpperCase() === 'IMAGE';
+          if (wantsImageByText && !wantsPdfByText) return isImg;
+          if (wantsPdfByText && !wantsImageByText) return !isImg;
+          return true;
+        })
+        .slice(0, 2);
+      for (const item of matched) {
+        if (!item?.url || !/^https:\/\//i.test(String(item.url).trim())) continue;
+        const assetType: 'PDF' | 'IMAGE' =
+          String(item.type || '').toUpperCase() === 'IMAGE' ? 'IMAGE' : 'PDF';
+        const title = String(item.title || 'Attachment').trim();
+        pendingMediaAssets.push({
+          type: assetType,
+          title,
+          url: String(item.url).trim(),
+          fileName: `${title.replace(/[^a-zA-Z0-9._-]+/g, '_')}.${assetType === 'PDF' ? 'pdf' : 'jpg'}`,
+          mimeType: assetType === 'PDF' ? 'application/pdf' : 'image/jpeg',
+          caption: undefined,
+        });
+      }
+      if (pendingMediaAssets.length > 0) {
+        this.logger.log(
+          `[Worker] Deterministic media intent matched ${pendingMediaAssets.length} asset(s) for "${rawCustomerTypedText.slice(0, 60)}"`,
+        );
+      }
+    }
+
+    // Detect bare catalog-title hallucinations (e.g. "ASAYLESTECH CATALOGUE IMAGE")
+    const normalizedReply = finalReplyText.trim().toLowerCase().replace(/\s+/g, ' ');
+    const isBareCatalogTitle = mediaCatalog.some((item: any) => {
+      const t = String(item.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      return t && (normalizedReply === t || (normalizedReply.length <= t.length + 12 && normalizedReply.includes(t)));
+    });
+    const isShortSendAnnouncement =
+      pendingMediaAssets.length > 0 &&
+      finalReplyText.length <= 140 &&
+      (isBareCatalogTitle ||
+        /\b(bhej raha|bhej rahi|bhej diya|bhej di|sending|sent it|here is|attached|catalogue|catalog|pdf|image|photo)\b/i.test(finalReplyText));
+
+    // If the model hallucinated a bare catalog title when NO file should be sent,
+    // regenerate a real natural answer focused strictly on the customer's message/photo.
+    if (isBareCatalogTitle && pendingMediaAssets.length === 0) {
+      this.logger.warn(
+        `[Worker] Suppressed bare catalog title hallucination ("${finalReplyText}") on conversation ${conversationId}; regenerating natural reply.`,
+      );
+      try {
+        const cleanRetry = await this.nemotron.generateTextResponse({
+          messages: [
+            { role: 'system', content: systemPrompt },
+            {
+              role: 'user',
+              content: `${effectiveUserPrompt}\n\n(Reply naturally about what the customer actually shared or asked. Do NOT output any file name or catalog title.)`,
+            },
+          ],
+          toolChoice: 'none',
+          temperature: 0.3,
+          maxTokens: 350,
+        });
+        const retryText = this.humanizeReplyText(cleanRetry.content || '');
+        if (retryText) finalReplyText = retryText;
+      } catch {
+        finalReplyText = 'Haan batao, iske baare me kya jaanna chahte ho?';
+      }
+    }
+
+    // When sending PDFs/images, skip bare catalog titles and "Sending you..." announcements
+    // so the customer receives ONLY the clean native file/photo bubble (zero extra text!).
+    if (!isShortSendAnnouncement && finalReplyText) {
+      await this.sendOutboundResponse(
+        businessId,
+        conversationId,
+        channelId,
+        message,
+        finalReplyText
+      );
+    }
 
     // Send stylish Appointment Confirmation Card directly to the customer (preserving WhatsApp formatting).
     if (customerAppointmentCardText) {
@@ -742,53 +843,6 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
         customerAppointmentCardText,
         'appointment_card',
       );
-    }
-
-    // Deterministic intent safety net: check ONLY the customer's actual typed text
-    // (NOT system placeholders like "[Customer attached an image...]" or "[IMAGE]").
-    const rawCustomerTypedText = (message.text || '').trim();
-    const isMediaPlaceholder =
-      !rawCustomerTypedText ||
-      /^\[(IMAGE|VIDEO|AUDIO|DOCUMENT|TEXT|Customer sent a sticker)\]$/i.test(rawCustomerTypedText);
-    if (
-      pendingMediaAssets.length === 0 &&
-      mediaCatalog.length > 0 &&
-      message.channelType === 'WHATSAPP' &&
-      !isMediaPlaceholder &&
-      message.contentType !== 'IMAGE'
-    ) {
-      const lowerPrompt = rawCustomerTypedText.toLowerCase();
-      const wantsImage = /\b(image|images|iamge|imge|imgae|img|imgs|photo|photos|phto|pic|pics|picture|sample|design|gallery|tasveer|snap)\b/i.test(lowerPrompt);
-      const wantsPdf = /\b(pdf|pfd|brochure|brocher|broucher|catalog|catalogue|catlog|catlogue|price\s*list|rate\s*list|menu|deck|doc|document)\b/i.test(lowerPrompt);
-      if (wantsImage || wantsPdf) {
-        const matched = mediaCatalog
-          .filter((item: any) => {
-            const isImg = String(item.type || '').toUpperCase() === 'IMAGE';
-            if (wantsImage && !wantsPdf) return isImg;
-            if (wantsPdf && !wantsImage) return !isImg;
-            return true;
-          })
-          .slice(0, 2);
-        for (const item of matched) {
-          if (!item?.url || !/^https:\/\//i.test(String(item.url).trim())) continue;
-          const assetType: 'PDF' | 'IMAGE' =
-            String(item.type || '').toUpperCase() === 'IMAGE' ? 'IMAGE' : 'PDF';
-          const title = String(item.title || 'Attachment').trim();
-          pendingMediaAssets.push({
-            type: assetType,
-            title,
-            url: String(item.url).trim(),
-            fileName: `${title.replace(/[^a-zA-Z0-9._-]+/g, '_')}.${assetType === 'PDF' ? 'pdf' : 'jpg'}`,
-            mimeType: assetType === 'PDF' ? 'application/pdf' : 'image/jpeg',
-            caption: undefined,
-          });
-        }
-        if (pendingMediaAssets.length > 0) {
-          this.logger.log(
-            `[Worker] Deterministic media intent matched ${pendingMediaAssets.length} asset(s) for "${effectiveUserPrompt.slice(0, 60)}"`,
-          );
-        }
-      }
     }
 
     // Dispatch up to 2 pre-approved PDFs / Images requested via send_media_asset tool.
@@ -899,9 +953,9 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
     const contactLine = params.businessPhone ? `📍 *Contact:* ${params.businessPhone}` : '';
 
     return [
-      '╭────────────────────────────╮',
-      '│  ✅ *APPOINTMENT CONFIRMED*  │',
-      '╰────────────────────────────╯',
+      '━━━━━━━━━━━━━━━',
+      '✅ *APPOINTMENT CONFIRMED*',
+      '━━━━━━━━━━━━━━━',
       '',
       `Hi *${customerName}*! 🙌`,
       `Your appointment with *${params.businessName}* is booked.`,
@@ -942,9 +996,9 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       }
 
       const alertText = [
-        '╭────────────────────────────╮',
-        '│  🚨 *HUMAN SUPPORT NEEDED*   │',
-        '╰────────────────────────────╯',
+        '━━━━━━━━━━━━━━━',
+        '🚨 *HUMAN SUPPORT NEEDED*',
+        '━━━━━━━━━━━━━━━',
         '',
         `🏢 *Business:* ${params.businessName}`,
         `👤 *Customer:* ${params.customerName}`,
@@ -952,7 +1006,7 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
         `💬 *Reason:* ${params.reason}`,
         `📩 *Last Msg:* "${params.latestMessage.slice(0, 260)}"`,
         '',
-        '━━━━━━━━━━━━━━━━━━━━━━',
+        '━━━━━━━━━━━━━━━',
         '⏸️ _AI paused for this chat. Please reply directly._',
         '⚡ _Powered by BisbBot • ASAYLES_',
       ].join('\n');
@@ -1011,13 +1065,13 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       const notesLine = params.args.notes ? `📝 *Notes:* ${params.args.notes}` : '';
 
       const alertText = [
-        '╭────────────────────────────╮',
-        '│  ✨ *NEW BOOKING CONFIRMED*  │',
-        '╰────────────────────────────╯',
+        '━━━━━━━━━━━━━━━',
+        '✨ *NEW BOOKING CONFIRMED*',
+        '━━━━━━━━━━━━━━━',
         '',
         `🏢 *Business:* ${params.businessName}`,
         `🔖 *Booking ID:* \`${shortRef}\``,
-        '━━━━━━━━━━━━━━━━━━━━━━',
+        '━━━━━━━━━━━━━━━',
         '',
         `👤 *Client:* ${customerName}`,
         `📞 *Phone:* ${customerPhone}`,
@@ -1026,7 +1080,7 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
         `⏰ *Time:* ${timeLabel}`,
         notesLine,
         '',
-        '━━━━━━━━━━━━━━━━━━━━━━',
+        '━━━━━━━━━━━━━━━',
         '⚡ _Powered by BisbBot • ASAYLES_',
       ]
         .filter((line) => line !== '')
