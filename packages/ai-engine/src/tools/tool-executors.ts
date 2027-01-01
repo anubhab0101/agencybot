@@ -960,16 +960,24 @@ export class ToolExecutor {
     const wantsPdf = /\b(pdf|pfd|brochure|brocher|broucher|catalog|catalogue|catlog|catlogue|price\s*list|rate\s*list|menu|deck|doc|document|details|info|profile)\b/i.test(q);
     const queryTokens = q.split(/[^a-z0-9]+/i).filter((t) => t.length >= 2);
 
+    // Strictly honor explicit media type requests so IMAGE never returns PDF or vice versa.
+    const typeFilteredCatalog =
+      wantsImage && !wantsPdf
+        ? imageItems
+        : wantsPdf && !wantsImage
+          ? pdfItems
+          : validCatalog;
+
     let matches: any[] = [];
     // 1. Exact title match
-    const exact = validCatalog.find(
+    const exact = typeFilteredCatalog.find(
       (item: any) => item.title.trim().toLowerCase() === q,
     );
     if (exact) {
       matches = [exact];
     } else {
       // 2. Substring / token overlap ranking (returns up to 2 best matches)
-      matches = validCatalog
+      matches = typeFilteredCatalog
         .map((item: any) => {
           const titleLower = item.title.trim().toLowerCase();
           let score = 0;
@@ -977,9 +985,6 @@ export class ToolExecutor {
           for (const token of queryTokens) {
             if (titleLower.includes(token)) score += 2;
           }
-          const isImg = String(item.type || '').toUpperCase() === 'IMAGE';
-          if (wantsImage && isImg) score += 3;
-          if (wantsPdf && !isImg) score += 3;
           return { item, score };
         })
         .filter((entry) => entry.score > 0)
@@ -989,12 +994,12 @@ export class ToolExecutor {
     }
 
     // 3. Smart type fallback: if customer just said "pdf" or "photo", send up to 2 of that type automatically.
-    if (matches.length === 0 && wantsImage && imageItems.length > 0) {
+    if (matches.length === 0 && wantsImage && !wantsPdf && imageItems.length > 0) {
       matches = imageItems.slice(0, 2);
-    } else if (matches.length === 0 && wantsPdf && pdfItems.length > 0) {
+    } else if (matches.length === 0 && wantsPdf && !wantsImage && pdfItems.length > 0) {
       matches = pdfItems.slice(0, 2);
-    } else if (matches.length === 0 && validCatalog.length <= 2) {
-      matches = validCatalog.slice(0, 2);
+    } else if (matches.length === 0 && typeFilteredCatalog.length > 0 && typeFilteredCatalog.length <= 2) {
+      matches = typeFilteredCatalog.slice(0, 2);
     }
 
     if (matches.length === 0) {
@@ -1031,17 +1036,14 @@ export class ToolExecutor {
       };
     });
 
-    return {
-      toolName: 'send_media_asset',
-      success: true,
-      data: {
-        assets: preparedAssets,
-        // Keep top-level fields for backward compatibility
-        ...preparedAssets[0],
-      },
-      message: `Prepared ${preparedAssets.length} file(s) (${preparedAssets
-        .map((a) => `${a.type} "${a.title}"`)
-        .join(', ')}) for immediate direct delivery to the customer.`,
-    };
+      return {
+        toolName: 'send_media_asset',
+        success: true,
+        data: {
+          assets: preparedAssets,
+          ...preparedAssets[0],
+        },
+        message: `Prepared ${preparedAssets.length} file(s). The system will send them silently without captions or announcement text.`,
+      };
   }
 }
