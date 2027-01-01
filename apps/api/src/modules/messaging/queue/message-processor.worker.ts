@@ -745,8 +745,8 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       message.channelType === 'WHATSAPP'
     ) {
       const lowerPrompt = effectiveUserPrompt.toLowerCase();
-      const wantsImage = /\b(image|img|photo|pic|picture|sample|design|gallery|tasveer|snap)\b/i.test(lowerPrompt);
-      const wantsPdf = /\b(pdf|brochure|catalog|catalogue|price\s*list|rate\s*list|menu|deck|doc|document)\b/i.test(lowerPrompt);
+      const wantsImage = /\b(image|images|iamge|imge|imgae|img|imgs|photo|photos|phto|pic|pics|picture|sample|design|gallery|tasveer|snap)\b/i.test(lowerPrompt);
+      const wantsPdf = /\b(pdf|pfd|brochure|brocher|broucher|catalog|catalogue|catlog|catlogue|price\s*list|rate\s*list|menu|deck|doc|document)\b/i.test(lowerPrompt);
       if (wantsImage || wantsPdf) {
         const matched = mediaCatalog
           .filter((item: any) => {
