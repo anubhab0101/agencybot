@@ -49,6 +49,10 @@ services:
         value: nvidia/nemotron-3.5-super-vl-120b-a12b
       - key: NVIDIA_EMBEDDING_MODEL
         value: nvidia/nemotron-3.5-embed-1b
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_EMBEDDING_MODEL
+        value: gemini-embedding-001
       # Must be 32+ char strong random values when NODE_ENV=production
       - key: EVOLUTION_API_URL
         sync: false

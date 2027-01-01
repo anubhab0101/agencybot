@@ -80,7 +80,12 @@ export function mapBusiness(raw: any): Business {
     },
     metrics: {
       messagesCount: countOrNull(counts.messages),
-      aiResolutionRate: typeof settings.aiResolutionRate === 'number' ? settings.aiResolutionRate : null,
+      aiResolutionRate:
+        typeof raw?.aiResolutionRate === 'number' && Number.isFinite(raw.aiResolutionRate)
+          ? raw.aiResolutionRate
+          : typeof settings.aiResolutionRate === 'number'
+            ? settings.aiResolutionRate
+            : null,
       appointmentsBooked: countOrNull(counts.appointments),
       conversationsCount: countOrNull(counts.conversations),
     },

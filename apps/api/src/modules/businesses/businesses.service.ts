@@ -94,7 +94,7 @@ export class BusinessesService {
       where.active = query.active;
     }
 
-    return this.prisma.business.findMany({
+    const businesses = await this.prisma.business.findMany({
       where,
       include: {
         profile: true,
@@ -123,6 +123,31 @@ export class BusinessesService {
         },
       },
       orderBy: { createdAt: 'desc' },
+    });
+
+    if (businesses.length === 0) return businesses;
+
+    const businessIds = businesses.map((b) => b.id);
+    const takeoverCounts = await this.prisma.conversation.groupBy({
+      by: ['businessId'],
+      where: {
+        businessId: { in: businessIds },
+        OR: [{ humanTakeover: true }, { status: 'TAKEN_OVER' }],
+      },
+      _count: { id: true },
+    });
+    const takeoverByBiz = new Map(
+      takeoverCounts.map((row) => [row.businessId, row._count.id]),
+    );
+
+    return businesses.map((business) => {
+      const total = business._count.conversations;
+      const takeovers = takeoverByBiz.get(business.id) || 0;
+      const aiResolutionRate =
+        total > 0
+          ? Math.round((Math.max(0, total - takeovers) / total) * 1000) / 10
+          : null;
+      return { ...business, aiResolutionRate };
     });
   }
 
@@ -164,7 +189,20 @@ export class BusinessesService {
       throw new NotFoundException(`Business with ID '${id}' not found`);
     }
 
-    return business;
+    const total = business._count.conversations;
+    let aiResolutionRate: number | null = null;
+    if (total > 0) {
+      const takeovers = await this.prisma.conversation.count({
+        where: {
+          businessId: id,
+          OR: [{ humanTakeover: true }, { status: 'TAKEN_OVER' }],
+        },
+      });
+      aiResolutionRate =
+        Math.round((Math.max(0, total - takeovers) / total) * 1000) / 10;
+    }
+
+    return { ...business, aiResolutionRate };
   }
 
   async update(id: string, dto: UpdateBusinessDto) {
@@ -301,11 +339,21 @@ export class BusinessesService {
       }),
     ]);
 
+    const aiResolutionRate =
+      totalConversations > 0
+        ? Math.round(
+            (Math.max(0, totalConversations - humanTakeoverConversations) /
+              totalConversations) *
+              1000,
+          ) / 10
+        : null;
+
     return {
       businessId: id,
       totalConversations,
       openConversations,
       humanTakeoverConversations,
+      aiResolutionRate,
       totalContacts,
       activeChannels,
       messagesToday,

@@ -454,26 +454,103 @@ export class NemotronClient {
   }
 
   /**
-   * Generate vector embeddings for RAG indexing and similarity queries
+   * Generate vector embeddings via Google Gemini REST API (free tier, zero extra SDK deps).
+   */
+  private async generateGeminiEmbeddings(
+    sanitizedInputs: string[],
+    apiKey: string,
+  ): Promise<number[][]> {
+    const model = (
+      process.env.GEMINI_EMBEDDING_MODEL || 'gemini-embedding-001'
+    )
+      .trim()
+      .replace(/^models\//, '');
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:batchEmbedContents`;
+
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        requests: sanitizedInputs.map((text) => ({
+          model: `models/${model}`,
+          content: {
+            parts: [{ text }],
+          },
+        })),
+      }),
+      signal: AbortSignal.timeout(20_000),
+    });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      const error = new Error(
+        `Gemini embedding failed (HTTP ${response.status}): ${errText.slice(0, 200)}`,
+      ) as Error & { status?: number };
+      error.status = response.status;
+      throw error;
+    }
+
+    const data = (await response.json()) as {
+      embeddings?: Array<{ values?: number[] }>;
+    };
+    const vectors = (data.embeddings || [])
+      .map((item) => item.values)
+      .filter((v): v is number[] => Array.isArray(v) && v.length > 0);
+
+    if (vectors.length !== sanitizedInputs.length) {
+      throw new Error('Gemini embedding API returned an incomplete embedding list');
+    }
+    return vectors;
+  }
+
+  /**
+   * Generate vector embeddings for RAG indexing and similarity queries.
+   * Prefers Google Gemini free embeddings when GEMINI_API_KEY is set (keeps vector
+   * dimensions consistent across indexing and queries while NVIDIA embed models are degraded).
    */
   async generateEmbedding(input: string | string[]): Promise<number[] | number[][]> {
-    const client = this.getClient();
-    return this.executeWithRetry('generateEmbedding', async () => {
-      const inputs = Array.isArray(input) ? input : [input];
-      const sanitizedInputs = inputs.map((t) => t.trim().replace(/\n+/g, ' '));
+    const inputs = Array.isArray(input) ? input : [input];
+    const sanitizedInputs = inputs.map((t) => t.trim().replace(/\n+/g, ' '));
+    const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim();
+    const preferredProvider = (process.env.EMBEDDING_PROVIDER || '').trim().toLowerCase();
 
-      const response = await client.embeddings.create({
-        model: this.embeddingModel,
-        input: sanitizedInputs,
-        encoding_format: 'float',
+    if (geminiApiKey && preferredProvider !== 'nvidia') {
+      const vectors = await this.executeWithRetry('generateGeminiEmbeddings', () =>
+        this.generateGeminiEmbeddings(sanitizedInputs, geminiApiKey),
+      );
+      return Array.isArray(input) ? vectors : vectors[0]!;
+    }
+
+    try {
+      const client = this.getClient();
+      return await this.executeWithRetry('generateEmbedding', async () => {
+        const response = await client.embeddings.create({
+          model: this.embeddingModel,
+          input: sanitizedInputs,
+          encoding_format: 'float',
+        });
+
+        if (!response.data || response.data.length === 0) {
+          throw new Error('Failed to generate embeddings: empty response from NVIDIA API');
+        }
+
+        const embeddings = response.data.map((item) => item.embedding);
+        return Array.isArray(input) ? embeddings : embeddings[0]!;
       });
-
-      if (!response.data || response.data.length === 0) {
-        throw new Error('Failed to generate embeddings: empty response from NVIDIA API');
+    } catch (nvidiaError) {
+      if (geminiApiKey) {
+        console.warn(
+          '[NemotronClient] NVIDIA embeddings failed; falling back to Google Gemini free embeddings.',
+        );
+        const vectors = await this.executeWithRetry('generateGeminiEmbeddings', () =>
+          this.generateGeminiEmbeddings(sanitizedInputs, geminiApiKey),
+        );
+        return Array.isArray(input) ? vectors : vectors[0]!;
       }
-
-      const embeddings = response.data.map((item) => item.embedding);
-      return Array.isArray(input) ? embeddings : embeddings[0]!;
-    });
+      throw nvidiaError;
+    }
   }
 }
