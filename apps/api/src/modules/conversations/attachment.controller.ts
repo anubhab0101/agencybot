@@ -31,15 +31,36 @@ export class AttachmentController {
     // Only the writer's exact local storage format is eligible, never an arbitrary path or URL.
     const prefix = `/uploads/whatsapp/${businessId}/whatsapp_${businessId}_`;
     if (!message?.mediaUrl?.startsWith(prefix)) throw missing();
-    const timestamp = message.mediaUrl.slice(prefix.length);
-    if (!/^\d{1,16}$/.test(timestamp)) throw missing();
-    const file = resolve(process.cwd(), 'uploads', 'whatsapp', businessId, `whatsapp_${businessId}_${timestamp}`);
+    const suffix = message.mediaUrl.slice(prefix.length);
+    const match = suffix.match(/^(\d{1,16})(\.(?:jpg|jpeg|png|webp|gif|mp4|ogg|mp3|m4a|pdf|txt|csv))?$/i);
+    if (!match) throw missing();
+    const file = resolve(process.cwd(), 'uploads', 'whatsapp', businessId, `whatsapp_${businessId}_${suffix}`);
     try {
       if (await realpath(file) !== file || !(await stat(file)).isFile()) throw missing();
     } catch { throw missing(); }
 
+    const ext = (match[2] || '').toLowerCase();
+    const mimeByExt: Record<string, string> = {
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.png': 'image/png',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.mp4': 'video/mp4',
+      '.ogg': 'audio/ogg',
+      '.mp3': 'audio/mpeg',
+      '.m4a': 'audio/mp4',
+      '.pdf': 'application/pdf',
+      '.txt': 'text/plain; charset=utf-8',
+      '.csv': 'text/csv; charset=utf-8',
+    };
+    const contentType = mimeByExt[ext] || 'application/octet-stream';
+    const disposition = contentType.startsWith('image/') || contentType.startsWith('audio/') || contentType === 'application/pdf'
+      ? 'inline'
+      : 'attachment';
+
     res.set({ 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
-      'Content-Disposition': 'attachment', 'Content-Type': 'application/octet-stream' });
+      'Content-Disposition': disposition, 'Content-Type': contentType });
     await new Promise<void>((ok, fail) => res.sendFile(file, { cacheControl: false, lastModified: false },
       err => err ? fail(missing()) : ok()));
   }

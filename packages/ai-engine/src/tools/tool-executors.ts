@@ -1018,13 +1018,16 @@ export class ToolExecutor {
           ? match.fileName.trim()
           : `${title.replace(/[^a-zA-Z0-9._-]+/g, '_')}.${assetType === 'PDF' ? 'pdf' : 'jpg'}`;
       const mimeType = assetType === 'PDF' ? 'application/pdf' : 'image/jpeg';
+      // Only attach a caption if it is genuinely different from the file/title name.
+      const cleanCaption =
+        caption && caption.toLowerCase() !== title.toLowerCase() ? caption : undefined;
       return {
         type: assetType,
         title,
         url,
         fileName,
         mimeType,
-        caption: caption || title,
+        caption: cleanCaption,
       };
     });
 

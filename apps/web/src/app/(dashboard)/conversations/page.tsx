@@ -617,8 +617,10 @@ function ConversationsContent() {
                           </div>
                         )}
 
-                        {/* Text content */}
-                        <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
+                        {/* Text content (hide bare placeholder labels when actual media renders) */}
+                        {!(msg.mediaUrl && /^\[(IMAGE|AUDIO|VIDEO|DOCUMENT)\]$/i.test((msg.content || '').trim())) && (
+                          <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
+                        )}
 
                         {/* AI Reasoning Metadata Footer */}
                         {isAi && msg.aiMetadata && (

@@ -416,7 +416,14 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
         msg.senderType === 'CUSTOMER' ||
         msg.senderType === 'HUMAN_AGENT'
       ) {
-        chatMessages.push({ role: 'user', content: msg.content || msg.textContent || '' });
+        const rawText = msg.content || msg.textContent || '';
+        const normalizedHistoryText =
+          rawText === '[IMAGE]'
+            ? '(Customer sent a photo — they are sharing an image, NOT asking you to send one)'
+            : rawText === '[DOCUMENT]'
+              ? '(Customer sent a document — they are sharing a file, NOT asking you to send one)'
+              : rawText;
+        chatMessages.push({ role: 'user', content: normalizedHistoryText });
       }
     }
 
@@ -737,14 +744,20 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       );
     }
 
-    // Deterministic intent safety net: if the LLM skipped calling send_media_asset
-    // even though the customer directly asked for a PDF/brochure/photo/image, queue up to 2 matching catalog items.
+    // Deterministic intent safety net: check ONLY the customer's actual typed text
+    // (NOT system placeholders like "[Customer attached an image...]" or "[IMAGE]").
+    const rawCustomerTypedText = (message.text || '').trim();
+    const isMediaPlaceholder =
+      !rawCustomerTypedText ||
+      /^\[(IMAGE|VIDEO|AUDIO|DOCUMENT|TEXT|Customer sent a sticker)\]$/i.test(rawCustomerTypedText);
     if (
       pendingMediaAssets.length === 0 &&
       mediaCatalog.length > 0 &&
-      message.channelType === 'WHATSAPP'
+      message.channelType === 'WHATSAPP' &&
+      !isMediaPlaceholder &&
+      message.contentType !== 'IMAGE'
     ) {
-      const lowerPrompt = effectiveUserPrompt.toLowerCase();
+      const lowerPrompt = rawCustomerTypedText.toLowerCase();
       const wantsImage = /\b(image|images|iamge|imge|imgae|img|imgs|photo|photos|phto|pic|pics|picture|sample|design|gallery|tasveer|snap)\b/i.test(lowerPrompt);
       const wantsPdf = /\b(pdf|pfd|brochure|brocher|broucher|catalog|catalogue|catlog|catlogue|price\s*list|rate\s*list|menu|deck|doc|document)\b/i.test(lowerPrompt);
       if (wantsImage || wantsPdf) {
@@ -767,7 +780,7 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
             url: String(item.url).trim(),
             fileName: `${title.replace(/[^a-zA-Z0-9._-]+/g, '_')}.${assetType === 'PDF' ? 'pdf' : 'jpg'}`,
             mimeType: assetType === 'PDF' ? 'application/pdf' : 'image/jpeg',
-            caption: title,
+            caption: undefined,
           });
         }
         if (pendingMediaAssets.length > 0) {
@@ -1123,14 +1136,14 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
           documentUrl: asset.url,
           fileName: asset.fileName,
           mimetype: asset.mimeType,
-          caption: asset.caption || asset.title,
+          caption: asset.caption,
         });
       } else {
         await this.whatsAppService.sendMedia(
           businessId,
           inboundMsg.senderExternalId,
           asset.url,
-          asset.caption || asset.title,
+          asset.caption,
         );
       }
 
