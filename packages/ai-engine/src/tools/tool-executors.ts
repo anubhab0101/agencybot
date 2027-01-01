@@ -933,52 +933,112 @@ export class ToolExecutor {
     }
 
     const q = requestedTitle.toLowerCase();
-    const match =
-      catalog.find(
-        (item: any) =>
-          typeof item?.title === 'string' &&
-          item.title.trim().toLowerCase() === q,
-      ) ||
-      catalog.find(
-        (item: any) =>
-          typeof item?.title === 'string' &&
-          (item.title.trim().toLowerCase().includes(q) ||
-            q.includes(item.title.trim().toLowerCase())),
-      );
+    const validCatalog = catalog.filter(
+      (item: any) =>
+        item &&
+        typeof item.title === 'string' &&
+        typeof item.url === 'string' &&
+        /^https:\/\//i.test(item.url.trim()),
+    );
 
-    if (!match || typeof match.url !== 'string' || !/^https:\/\//i.test(match.url.trim())) {
+    if (validCatalog.length === 0) {
       return {
         toolName: 'send_media_asset',
         success: false,
-        message: `No matching pre-approved HTTPS PDF/image found for "${requestedTitle}". Available items: ${catalog
+        message: 'No valid HTTPS PDFs or images are configured in the business media catalog.',
+      };
+    }
+
+    const pdfItems = validCatalog.filter(
+      (item: any) => String(item.type || '').toUpperCase() !== 'IMAGE',
+    );
+    const imageItems = validCatalog.filter(
+      (item: any) => String(item.type || '').toUpperCase() === 'IMAGE',
+    );
+
+    const wantsImage = /\b(image|img|photo|pic|picture|snapshot|sample|design|gallery|photoes|tasveer)\b/i.test(q);
+    const wantsPdf = /\b(pdf|brochure|catalog|catalogue|price\s*list|rate\s*list|menu|deck|doc|document|details|info|profile)\b/i.test(q);
+    const queryTokens = q.split(/[^a-z0-9]+/i).filter((t) => t.length >= 2);
+
+    let matches: any[] = [];
+    // 1. Exact title match
+    const exact = validCatalog.find(
+      (item: any) => item.title.trim().toLowerCase() === q,
+    );
+    if (exact) {
+      matches = [exact];
+    } else {
+      // 2. Substring / token overlap ranking (returns up to 2 best matches)
+      matches = validCatalog
+        .map((item: any) => {
+          const titleLower = item.title.trim().toLowerCase();
+          let score = 0;
+          if (titleLower.includes(q) || q.includes(titleLower)) score += 10;
+          for (const token of queryTokens) {
+            if (titleLower.includes(token)) score += 2;
+          }
+          const isImg = String(item.type || '').toUpperCase() === 'IMAGE';
+          if (wantsImage && isImg) score += 3;
+          if (wantsPdf && !isImg) score += 3;
+          return { item, score };
+        })
+        .filter((entry) => entry.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 2)
+        .map((entry) => entry.item);
+    }
+
+    // 3. Smart type fallback: if customer just said "pdf" or "photo", send up to 2 of that type automatically.
+    if (matches.length === 0 && wantsImage && imageItems.length > 0) {
+      matches = imageItems.slice(0, 2);
+    } else if (matches.length === 0 && wantsPdf && pdfItems.length > 0) {
+      matches = pdfItems.slice(0, 2);
+    } else if (matches.length === 0 && validCatalog.length <= 2) {
+      matches = validCatalog.slice(0, 2);
+    }
+
+    if (matches.length === 0) {
+      return {
+        toolName: 'send_media_asset',
+        success: false,
+        message: `No matching pre-approved HTTPS PDF/image found for "${requestedTitle}". Available items: ${validCatalog
           .map((item: any) => item?.title)
           .filter(Boolean)
           .join(', ')}.`,
       };
     }
 
-    const assetType: 'PDF' | 'IMAGE' =
-      String(match.type || '').toUpperCase() === 'IMAGE' ? 'IMAGE' : 'PDF';
-    const url = match.url.trim();
-    const title = String(match.title || requestedTitle).trim();
-    const fileName =
-      typeof match.fileName === 'string' && match.fileName.trim()
-        ? match.fileName.trim()
-        : `${title.replace(/[^a-zA-Z0-9._-]+/g, '_')}.${assetType === 'PDF' ? 'pdf' : 'jpg'}`;
-    const mimeType = assetType === 'PDF' ? 'application/pdf' : 'image/jpeg';
-
-    return {
-      toolName: 'send_media_asset',
-      success: true,
-      data: {
+    const preparedAssets = matches.slice(0, 2).map((match: any) => {
+      const assetType: 'PDF' | 'IMAGE' =
+        String(match.type || '').toUpperCase() === 'IMAGE' ? 'IMAGE' : 'PDF';
+      const url = match.url.trim();
+      const title = String(match.title || requestedTitle).trim();
+      const fileName =
+        typeof match.fileName === 'string' && match.fileName.trim()
+          ? match.fileName.trim()
+          : `${title.replace(/[^a-zA-Z0-9._-]+/g, '_')}.${assetType === 'PDF' ? 'pdf' : 'jpg'}`;
+      const mimeType = assetType === 'PDF' ? 'application/pdf' : 'image/jpeg';
+      return {
         type: assetType,
         title,
         url,
         fileName,
         mimeType,
         caption: caption || title,
+      };
+    });
+
+    return {
+      toolName: 'send_media_asset',
+      success: true,
+      data: {
+        assets: preparedAssets,
+        // Keep top-level fields for backward compatibility
+        ...preparedAssets[0],
       },
-      message: `Prepared ${assetType} "${title}" for delivery to the customer.`,
+      message: `Prepared ${preparedAssets.length} file(s) (${preparedAssets
+        .map((a) => `${a.type} "${a.title}"`)
+        .join(', ')}) for immediate direct delivery to the customer.`,
     };
   }
 }

@@ -13,6 +13,7 @@ import {
   NemotronClient,
   RagEngine,
   buildDynamicSystemPrompt,
+  analyzeCustomerChatStyle,
   ALL_TOOLS,
   ToolExecutor,
   ChatMessage,
@@ -347,10 +348,22 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       : [];
     const mediaCatalogInstruction =
       mediaCatalog.length > 0
-        ? `\n\nAVAILABLE PDFs & IMAGES (use the send_media_asset tool when a customer asks for a brochure, catalog, price list, PDF, or product photo):\n${mediaCatalog
+        ? `\n\nAVAILABLE PDFs & IMAGES (DIRECT SEND — DO NOT ASK PERMISSION, DO NOT PASTE RAW LINKS!):\nWhenever customer intent asks for a brochure, pdf, catalog, price list, rate card, sample, photo, pic, image, or "details bhejo / dikhao", IMMEDIATELY call \`send_media_asset\` without asking "PDF bheju ya image link?".\n${mediaCatalog
             .map((item: any) => `- "${item.title}" (${String(item.type || 'PDF').toUpperCase()})`)
             .join('\n')}`
         : '';
+
+    // Analyze customer's real texting style from recent inbound messages (zero latency)
+    const customerInboundTexts = recentMessages
+      .filter(
+        (m) =>
+          m.senderType === 'CONTACT' ||
+          m.senderType === 'CUSTOMER' ||
+          m.senderType === 'USER',
+      )
+      .map((m) => m.content || m.textContent || '');
+    if (effectiveUserPrompt) customerInboundTexts.push(effectiveUserPrompt);
+    const customerStyle = analyzeCustomerChatStyle(customerInboundTexts);
 
     const systemPrompt = buildDynamicSystemPrompt(
       {
@@ -384,6 +397,7 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
         channelType: message.channelType,
         currentDateTime: new Date(),
         isFirstReply: !hasPriorAiReply,
+        customerStyleInstruction: customerStyle.summaryInstruction,
       }
     );
 
@@ -440,11 +454,13 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
         tools: enabledTools,
         temperature: 0.4,
         maxTokens:
-          String(
-            businessSettings.toneOfVoice || businessSettings.tone || profile?.tone || '',
-          ).toUpperCase() === 'HUMAN'
-            ? 700
-            : 450,
+          customerStyle.length === 'ULTRA_SHORT'
+            ? 220
+            : String(
+                  businessSettings.toneOfVoice || businessSettings.tone || profile?.tone || '',
+                ).toUpperCase() === 'HUMAN'
+              ? 650
+              : 420,
       });
 
       // Execute function calls returned by Nemotron; custom tool payloads are not supported.
@@ -548,14 +564,22 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
 
           if (toolCall.function.name === 'send_media_asset' && executionResult.success) {
             const mediaData = (executionResult.data || {}) as Record<string, any>;
-            if (mediaData.url && mediaData.type) {
+            const assetsList = Array.isArray(mediaData.assets)
+              ? mediaData.assets
+              : mediaData.url && mediaData.type
+                ? [mediaData]
+                : [];
+            for (const item of assetsList.slice(0, 2)) {
+              if (!item?.url) continue;
+              const alreadyQueued = pendingMediaAssets.some((a) => a.url === String(item.url));
+              if (alreadyQueued || pendingMediaAssets.length >= 2) continue;
               pendingMediaAssets.push({
-                type: String(mediaData.type).toUpperCase() === 'IMAGE' ? 'IMAGE' : 'PDF',
-                title: String(mediaData.title || 'Attachment'),
-                url: String(mediaData.url),
-                fileName: String(mediaData.fileName || 'document.pdf'),
-                mimeType: String(mediaData.mimeType || 'application/pdf'),
-                caption: mediaData.caption ? String(mediaData.caption) : undefined,
+                type: String(item.type).toUpperCase() === 'IMAGE' ? 'IMAGE' : 'PDF',
+                title: String(item.title || 'Attachment'),
+                url: String(item.url),
+                fileName: String(item.fileName || 'document.pdf'),
+                mimeType: String(item.mimeType || 'application/pdf'),
+                caption: item.caption ? String(item.caption) : undefined,
               });
             }
           }
@@ -713,15 +737,19 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       );
     }
 
-    // Dispatch any pre-approved PDF / Image requested via send_media_asset tool.
+    // Dispatch up to 2 pre-approved PDFs / Images requested via send_media_asset tool.
     if (pendingMediaAssets.length > 0 && message.channelType === 'WHATSAPP') {
-      for (const asset of pendingMediaAssets) {
+      const toSend = pendingMediaAssets.slice(0, 2);
+      for (let i = 0; i < toSend.length; i++) {
+        if (i > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 800));
+        }
         await this.sendOutboundMediaAsset(
           businessId,
           conversationId,
           channelId,
           message,
-          asset,
+          toSend[i]!,
         );
       }
     }

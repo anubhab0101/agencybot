@@ -1420,6 +1420,122 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     return { success: true, messageId: result?.key?.id, timestamp: new Date() };
   }
 
+  private normalizeDirectMediaUrl(rawUrl: string): string {
+    const trimmed = rawUrl.trim();
+    // Google Drive share links -> direct download
+    const gdriveFileMatch = trimmed.match(
+      /^https?:\/\/drive\.google\.com\/file\/d\/([^/?#]+)/i,
+    );
+    if (gdriveFileMatch?.[1]) {
+      return `https://drive.google.com/uc?export=download&id=${gdriveFileMatch[1]}`;
+    }
+    const gdriveOpenMatch = trimmed.match(
+      /^https?:\/\/drive\.google\.com\/open\?.*?[&?]id=([^&#]+)/i,
+    );
+    if (gdriveOpenMatch?.[1]) {
+      return `https://drive.google.com/uc?export=download&id=${gdriveOpenMatch[1]}`;
+    }
+    // Dropbox share links -> direct download
+    if (/^https?:\/\/(www\.)?dropbox\.com\//i.test(trimmed)) {
+      if (trimmed.includes('dl=0')) return trimmed.replace('dl=0', 'dl=1');
+      if (!trimmed.includes('dl=1')) {
+        return `${trimmed}${trimmed.includes('?') ? '&' : '?'}dl=1`;
+      }
+    }
+    return trimmed;
+  }
+
+  private detectMimeFromBuffer(buffer: Buffer, fallbackMime: string): string {
+    if (buffer.length >= 4) {
+      if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+        return 'image/jpeg';
+      }
+      if (
+        buffer[0] === 0x89 &&
+        buffer[1] === 0x50 &&
+        buffer[2] === 0x4e &&
+        buffer[3] === 0x47
+      ) {
+        return 'image/png';
+      }
+      if (buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46) {
+        return 'image/gif';
+      }
+      if (
+        buffer.length >= 12 &&
+        buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+      ) {
+        return 'image/webp';
+      }
+      if (buffer.subarray(0, 4).toString('ascii') === '%PDF') {
+        return 'application/pdf';
+      }
+    }
+    return fallbackMime;
+  }
+
+  private async downloadDirectMediaBuffer(
+    rawUrl: string,
+    expectedKind: 'image' | 'document',
+  ): Promise<{ buffer: Buffer; mimetype: string }> {
+    const normalizedUrl = this.normalizeDirectMediaUrl(rawUrl);
+    const response = await fetch(normalizedUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; BisbBot/1.0)',
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    if (!response.ok) {
+      throw new ServiceUnavailableException(
+        `Could not download media (HTTP ${response.status}) from provided URL.`,
+      );
+    }
+
+    const contentType = (response.headers.get('content-type') || '')
+      .split(';')[0]!
+      .trim()
+      .toLowerCase();
+    const arrayBuffer = await response.arrayBuffer();
+    if (arrayBuffer.byteLength === 0) {
+      throw new BadRequestException('Downloaded media file is empty.');
+    }
+    if (arrayBuffer.byteLength > 20 * 1024 * 1024) {
+      throw new BadRequestException('Media file exceeds the 20 MB WhatsApp limit.');
+    }
+
+    const buffer = Buffer.from(arrayBuffer);
+    const head = buffer.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+    if (
+      contentType.includes('text/html') ||
+      head.startsWith('<!doctype html') ||
+      head.startsWith('<html')
+    ) {
+      throw new BadRequestException(
+        'The URL returned an HTML webpage instead of a direct PDF/image file. Use a direct download link (public Drive/CDN URL).',
+      );
+    }
+
+    const fallbackMime =
+      contentType && contentType !== 'application/octet-stream'
+        ? contentType
+        : expectedKind === 'image'
+          ? 'image/jpeg'
+          : 'application/pdf';
+    const mimetype = this.detectMimeFromBuffer(buffer, fallbackMime);
+
+    if (expectedKind === 'image' && !mimetype.startsWith('image/')) {
+      throw new BadRequestException(
+        `URL did not return a valid image (detected ${mimetype}).`,
+      );
+    }
+
+    return { buffer, mimetype };
+  }
+
   async sendMedia(
     businessId: string,
     number: string,
@@ -1434,7 +1550,7 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     }
 
     const cleanNumber = number.includes('@') ? number : `${number}@s.whatsapp.net`;
-    const lowerUrl = mediaUrl.toLowerCase();
+    const lowerUrl = mediaUrl.toLowerCase().split('?')[0] || '';
     const isPdfOrDoc =
       lowerUrl.endsWith('.pdf') ||
       lowerUrl.endsWith('.doc') ||
@@ -1447,7 +1563,7 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       lowerUrl.endsWith('.csv');
 
     if (isPdfOrDoc) {
-      const fileName = path.basename(mediaUrl.split('?')[0] || 'document.pdf');
+      const fileName = path.basename(lowerUrl || 'document.pdf');
       const mimetype = lowerUrl.endsWith('.pdf')
         ? 'application/pdf'
         : 'application/octet-stream';
@@ -1459,12 +1575,17 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       });
     }
 
+    const { buffer, mimetype } = await this.downloadDirectMediaBuffer(mediaUrl, 'image');
     const result = await session.socket.sendMessage(cleanNumber, {
-      image: { url: mediaUrl },
+      image: buffer,
+      mimetype,
       caption,
     });
     this.trackBotSentMessageId(result?.key?.id);
-    return { success: true, messageId: result?.key?.id, timestamp: new Date() };
+    this.logger.log(
+      `Sent WhatsApp image (${mimetype}, ${buffer.length} bytes) to ${cleanNumber} (business=${businessId}, messageId=${result?.key?.id || 'n/a'})`,
+    );
+    return { success: true, messageId: result?.key?.id, mimetype, timestamp: new Date() };
   }
 
   async sendDocument(
@@ -1487,16 +1608,22 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
 
     const cleanNumber = number.includes('@') ? number : `${number}@s.whatsapp.net`;
     const fileName = (options.fileName || 'document.pdf').trim();
-    const mimetype = (options.mimetype || 'application/pdf').trim();
+    let mimetype = (options.mimetype || 'application/pdf').trim();
 
-    let documentPayload: Buffer | { url: string };
+    let documentPayload: Buffer;
     if (options.documentBase64) {
       const cleaned = options.documentBase64.includes(',')
         ? options.documentBase64.split(',').pop() || ''
         : options.documentBase64;
       documentPayload = Buffer.from(cleaned, 'base64');
+      mimetype = this.detectMimeFromBuffer(documentPayload, mimetype);
     } else if (options.documentUrl) {
-      documentPayload = { url: options.documentUrl };
+      const downloaded = await this.downloadDirectMediaBuffer(
+        options.documentUrl,
+        'document',
+      );
+      documentPayload = downloaded.buffer;
+      mimetype = downloaded.mimetype;
     } else {
       throw new BadRequestException('Either documentUrl or documentBase64 is required');
     }
@@ -1509,9 +1636,9 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     });
     this.trackBotSentMessageId(result?.key?.id);
     this.logger.log(
-      `Sent WhatsApp document "${fileName}" to ${cleanNumber} (business=${businessId}, messageId=${result?.key?.id || 'n/a'})`,
+      `Sent WhatsApp document "${fileName}" (${mimetype}, ${documentPayload.length} bytes) to ${cleanNumber} (business=${businessId}, messageId=${result?.key?.id || 'n/a'})`,
     );
-    return { success: true, messageId: result?.key?.id, fileName, timestamp: new Date() };
+    return { success: true, messageId: result?.key?.id, fileName, mimetype, timestamp: new Date() };
   }
 
   async requestPairingCode(businessId: string, phoneNumber: string) {

@@ -54,6 +54,7 @@ export interface PromptBuildContext {
   channelType?: string;
   currentDateTime?: Date;
   isFirstReply?: boolean;
+  customerStyleInstruction?: string;
 }
 
 const DAY_NAMES = [
@@ -223,6 +224,7 @@ ${hoursSection}
     ? `FIRST MESSAGE RULE: This is the customer's first message in the chat. Match the customer's EXACT language (if they wrote Odlish like "Are kan re bhai sabu bhala ta", reply in natural Odlish — NOT Hindi/Hinglish!). Greet them warmly like a human and politely ask which language they prefer (English, Hindi, Hinglish, Odia, ya koi bhi Indian language). Always spell the business name exactly as "${businessName}".`
     : `CONVERSATION CONTINUATION: Reply naturally in the same language the customer chose or is currently using. Do NOT repeat your full introduction or list all products on every message.`}
 - When the customer sends multiple lines/questions together, address them briefly in ONE single natural reply.
+${context?.customerStyleInstruction ? `\n${context.customerStyleInstruction}\n` : ''}
 ${profile?.customInstructions ? `- Business Details & Custom Instructions (follow facts strictly, but ALWAYS obey the short plain-text human WhatsApp style above):\n${profile.customInstructions}` : ''}
 
 ==================================================
@@ -265,7 +267,8 @@ Specific tool instructions:
 4. \`price_quote\`: Call this when the customer asks for a tailored estimate or quotation for services or products.
 5. \`order_placement\`: Call this when the customer confirms they want to place an order for products or services.
 6. \`lead_capture\`: Call this when a new customer shares their contact details, expresses strong buying interest, or requests follow-up from sales.
-7. \`human_handoff\`: Call this IMMEDIATELY if:
+7. \`send_media_asset\`: **DIRECT INTENT RULE (CRITICAL):** Whenever a customer shows intent to see a brochure, catalog, price list, rate card, PDF, document, photo, pic, image, sample, or says words like "pdf", "brochure", "photo", "image", "catalog", "details bhejo", "dikhao", "bhejo" — **CALL \`send_media_asset\` IMMEDIATELY without asking permission.** NEVER ask "PDF bheju ya image link?" or "Should I send the PDF?". Never paste raw URLs in text. After calling the tool, send ONE short natural human line (e.g., "Ye lo bhai, bhej diya." / "Sent it over!"). If up to 2 catalog items match their request, call \`send_media_asset\` for each (max 2).
+8. \`human_handoff\`: Call this IMMEDIATELY if:
    - The customer explicitly asks to speak with a human, manager, owner, or representative.
    - The customer expresses anger, files a formal dispute, or complains about defective items/poor service.
    - You cannot resolve their inquiry with 100% confidence using the Knowledge Base or tools.
