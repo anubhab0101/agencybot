@@ -737,6 +737,47 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       );
     }
 
+    // Deterministic intent safety net: if the LLM skipped calling send_media_asset
+    // even though the customer directly asked for a PDF/brochure/photo/image, queue up to 2 matching catalog items.
+    if (
+      pendingMediaAssets.length === 0 &&
+      mediaCatalog.length > 0 &&
+      message.channelType === 'WHATSAPP'
+    ) {
+      const lowerPrompt = effectiveUserPrompt.toLowerCase();
+      const wantsImage = /\b(image|img|photo|pic|picture|sample|design|gallery|tasveer|snap)\b/i.test(lowerPrompt);
+      const wantsPdf = /\b(pdf|brochure|catalog|catalogue|price\s*list|rate\s*list|menu|deck|doc|document)\b/i.test(lowerPrompt);
+      if (wantsImage || wantsPdf) {
+        const matched = mediaCatalog
+          .filter((item: any) => {
+            const isImg = String(item.type || '').toUpperCase() === 'IMAGE';
+            if (wantsImage && !wantsPdf) return isImg;
+            if (wantsPdf && !wantsImage) return !isImg;
+            return true;
+          })
+          .slice(0, 2);
+        for (const item of matched) {
+          if (!item?.url || !/^https:\/\//i.test(String(item.url).trim())) continue;
+          const assetType: 'PDF' | 'IMAGE' =
+            String(item.type || '').toUpperCase() === 'IMAGE' ? 'IMAGE' : 'PDF';
+          const title = String(item.title || 'Attachment').trim();
+          pendingMediaAssets.push({
+            type: assetType,
+            title,
+            url: String(item.url).trim(),
+            fileName: `${title.replace(/[^a-zA-Z0-9._-]+/g, '_')}.${assetType === 'PDF' ? 'pdf' : 'jpg'}`,
+            mimeType: assetType === 'PDF' ? 'application/pdf' : 'image/jpeg',
+            caption: title,
+          });
+        }
+        if (pendingMediaAssets.length > 0) {
+          this.logger.log(
+            `[Worker] Deterministic media intent matched ${pendingMediaAssets.length} asset(s) for "${effectiveUserPrompt.slice(0, 60)}"`,
+          );
+        }
+      }
+    }
+
     // Dispatch up to 2 pre-approved PDFs / Images requested via send_media_asset tool.
     if (pendingMediaAssets.length > 0 && message.channelType === 'WHATSAPP') {
       const toSend = pendingMediaAssets.slice(0, 2);
@@ -1102,9 +1143,16 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
         `Sent ${asset.type} "${asset.title}" to ${inboundMsg.senderExternalId} (business=${businessId})`,
       );
     } catch (err: any) {
-      this.logger.warn(
-        `Failed to send media asset "${asset.title}" (${err?.message})`,
+      const reason = err?.message || String(err);
+      this.logger.error(
+        `Failed to send ${asset.type} "${asset.title}" (url=${asset.url}) to ${inboundMsg.senderExternalId}: ${reason}`,
       );
+      await this.prisma.message
+        .updateMany({
+          where: { businessId, externalMessageId: `bisbbot:media:${inboundMsg.externalId}:${asset.fileName}`.slice(0, 180) },
+          data: { status: MessageStatus.FAILED },
+        })
+        .catch(() => {});
     }
   }
 
