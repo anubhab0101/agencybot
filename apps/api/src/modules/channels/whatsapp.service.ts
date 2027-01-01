@@ -1602,6 +1602,23 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     }
 
     const { buffer, mimetype } = await this.downloadDirectMediaBuffer(mediaUrl, 'image');
+    const whatsappInlineImageMimes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+    if (!whatsappInlineImageMimes.has(mimetype)) {
+      const ext = mimetype.split('/')[1]?.replace(/[^a-z0-9]/gi, '') || 'bin';
+      const baseName = path.basename(lowerUrl || `image.${ext}`);
+      const fileName = path.extname(baseName) ? baseName : `${baseName}.${ext}`;
+      this.logger.warn(
+        `Image MIME "${mimetype}" is not supported as an inline WhatsApp photo bubble; sending "${fileName}" as document instead (use .jpg or .png for inline preview).`,
+      );
+      const docResult = await session.socket.sendMessage(cleanNumber, {
+        document: buffer,
+        mimetype,
+        fileName,
+        caption,
+      });
+      this.trackBotSentMessageId(docResult?.key?.id);
+      return { success: true, messageId: docResult?.key?.id, mimetype, sentAs: 'document', timestamp: new Date() };
+    }
     const result = await session.socket.sendMessage(cleanNumber, {
       image: buffer,
       mimetype,
