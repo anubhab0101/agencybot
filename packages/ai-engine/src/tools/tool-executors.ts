@@ -956,8 +956,8 @@ export class ToolExecutor {
       (item: any) => String(item.type || '').toUpperCase() === 'IMAGE',
     );
 
-    const wantsImage = /\b(image|img|photo|pic|picture|snapshot|sample|design|gallery|photoes|tasveer)\b/i.test(q);
-    const wantsPdf = /\b(pdf|brochure|catalog|catalogue|price\s*list|rate\s*list|menu|deck|doc|document|details|info|profile)\b/i.test(q);
+    const wantsImage = /\b(image|images|iamge|imge|imgae|img|imgs|photo|photos|phto|pic|pics|picture|snapshot|sample|design|gallery|photoes|tasveer)\b/i.test(q);
+    const wantsPdf = /\b(pdf|pfd|brochure|brocher|broucher|catalog|catalogue|catlog|catlogue|price\s*list|rate\s*list|menu|deck|doc|document|details|info|profile)\b/i.test(q);
     const queryTokens = q.split(/[^a-z0-9]+/i).filter((t) => t.length >= 2);
 
     let matches: any[] = [];
