@@ -35,6 +35,8 @@ export function mapBusiness(raw: any): Business {
     address: profile.address || settings.address || '',
     phone: contact.phone || settings.phone || '',
     email: contact.email || settings.email || '',
+    upiId: typeof settings.upiId === 'string' ? settings.upiId : '',
+    gstin: typeof settings.gstin === 'string' ? settings.gstin : '',
     timezone: raw.timezone || profile.operatingHours?.timezone || settings.timezone || 'UTC',
     status: raw.active === false || raw.isActive === false ? 'PAUSED' : 'ACTIVE',
     operatingHours: businessHours(profile.operatingHours?.schedule || profile.operatingHours || settings.operatingHours),

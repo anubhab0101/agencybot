@@ -1,0 +1,96 @@
+# ==============================================================================
+# BisbBot AWS Free Plan Stack (EC2 t3.small / Lightsail - Mumbai ap-south-1)
+# Always-on 24x7: API + Next.js Web + Redis (BullMQ) + Nginx Reverse Proxy
+# Database: External TiDB Cloud Serverless (zero migration required)
+# ==============================================================================
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: bisbbot-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - bisbbot_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - bisbbot
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: bisbbot-api
+    restart: unless-stopped
+    env_file:
+      - .env.aws
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      KEEP_ALIVE_ENABLED: "false"
+      REDIS_URL: redis://redis:6379
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - bisbbot_sessions:/app/sessions
+      - bisbbot_uploads:/app/uploads
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:3001/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 25s
+      retries: 3
+    networks:
+      - bisbbot
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+        NEXT_PUBLIC_SOCKET_URL: ${NEXT_PUBLIC_SOCKET_URL}
+        NEXT_PUBLIC_DEMO_MODE: "false"
+    container_name: bisbbot-web
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+    depends_on:
+      api:
+        condition: service_started
+    networks:
+      - bisbbot
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: bisbbot-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/nginx/bisbbot.conf:/etc/nginx/conf.d/default.conf:ro
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+      - bisbbot_certbot:/var/www/certbot:ro
+    depends_on:
+      - api
+      - web
+    networks:
+      - bisbbot
+
+volumes:
+  bisbbot_sessions:
+  bisbbot_uploads:
+  bisbbot_redis:
+  bisbbot_certbot:
+
+networks:
+  bisbbot:
+    driver: bridge

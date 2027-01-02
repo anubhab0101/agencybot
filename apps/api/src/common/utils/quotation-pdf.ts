@@ -1,0 +1,184 @@
+export interface QuotationLineItem {
+  description: string;
+  quantity: number;
+  unitPrice: number;
+  total?: number;
+}
+
+export interface QuotationPdfInput {
+  quoteId: string;
+  businessName: string;
+  businessPhone?: string;
+  businessEmail?: string;
+  businessAddress?: string;
+  gstin?: string;
+  customerName: string;
+  customerPhone?: string;
+  items: QuotationLineItem[];
+  discountLabel?: string;
+  discountAmount?: number;
+  gstPercent?: number;
+  validDays?: number;
+  notes?: string;
+  date?: Date;
+}
+
+function escapePdfText(raw: string): string {
+  return String(raw || '')
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\\/g, '\\\\')
+    .replace(/\(/g, '\\(')
+    .replace(/\)/g, '\\)');
+}
+
+/**
+ * Pure-JS zero-dependency PDF 1.4 generator for clean, branded B2B quotations.
+ * Produces a valid single-page PDF Buffer ready to send via WhatsApp.
+ */
+export function generateQuotationPdfBuffer(input: QuotationPdfInput): Buffer {
+  const dateObj = input.date || new Date();
+  const dateStr = dateObj.toISOString().slice(0, 10);
+  const validDays = input.validDays && input.validDays > 0 ? input.validDays : 30;
+
+  const subtotal = input.items.reduce(
+    (sum, item) => sum + Number(item.total ?? item.quantity * item.unitPrice),
+    0,
+  );
+  const discount = Math.max(0, Math.min(subtotal, Number(input.discountAmount || 0)));
+  const taxable = Math.max(0, subtotal - discount);
+  const gstPercent = Math.max(0, Number(input.gstPercent || 0));
+  const gstAmount = gstPercent > 0 ? (taxable * gstPercent) / 100 : 0;
+  const grandTotal = taxable + gstAmount;
+
+  const cmds: string[] = [];
+  const textLine = (x: number, y: number, size: number, text: string, bold = false) => {
+    const font = bold ? 'F2' : 'F1';
+    cmds.push(`BT /${font} ${size} Tf 1 0 0 1 ${x} ${y} Tm (${escapePdfText(text)}) Tj ET`);
+  };
+  const hLine = (y: number, width = 0.7) => {
+    cmds.push(`${width} w 40 ${y} m 555 ${y} l S`);
+  };
+
+  // Header Banner
+  cmds.push('0.06 0.45 0.35 rg 40 760 515 55 re f 0 0 0 rg');
+  cmds.push('1 1 1 rg');
+  textLine(54, 790, 18, input.businessName || 'Quotation', true);
+  textLine(54, 772, 10, `QUOTATION  |  Ref: ${input.quoteId}  |  Date: ${dateStr}`);
+  cmds.push('0 0 0 rg');
+
+  // Business & Customer meta
+  let y = 735;
+  textLine(40, y, 10, 'FROM:', true);
+  textLine(320, y, 10, 'BILL TO:', true);
+  y -= 15;
+  textLine(40, y, 10, input.businessName, false);
+  textLine(320, y, 10, input.customerName || 'Valued Customer', false);
+  y -= 13;
+  if (input.businessPhone || input.customerPhone) {
+    textLine(40, y, 9, input.businessPhone ? `Phone: ${input.businessPhone}` : '');
+    textLine(320, y, 9, input.customerPhone ? `Phone: ${input.customerPhone}` : '');
+    y -= 13;
+  }
+  if (input.businessEmail) {
+    textLine(40, y, 9, `Email: ${input.businessEmail}`);
+    y -= 13;
+  }
+  if (input.gstin) {
+    textLine(40, y, 9, `GSTIN: ${input.gstin}`);
+    y -= 13;
+  }
+  if (input.businessAddress) {
+    textLine(40, y, 9, input.businessAddress.slice(0, 55));
+    y -= 13;
+  }
+
+  y -= 12;
+  hLine(y, 1);
+  y -= 16;
+
+  // Table header
+  cmds.push('0.93 0.96 0.95 rg 40 ' + (y - 4) + ' 515 18 re f 0 0 0 rg');
+  textLine(46, y, 9.5, 'ITEM / DESCRIPTION', true);
+  textLine(330, y, 9.5, 'QTY', true);
+  textLine(390, y, 9.5, 'RATE (INR)', true);
+  textLine(475, y, 9.5, 'AMOUNT (INR)', true);
+  y -= 20;
+
+  for (const item of input.items.slice(0, 18)) {
+    const lineTotal = Number(item.total ?? item.quantity * item.unitPrice);
+    textLine(46, y, 9, String(item.description || 'Item').slice(0, 46));
+    textLine(335, y, 9, String(item.quantity));
+    textLine(392, y, 9, Number(item.unitPrice).toFixed(2));
+    textLine(478, y, 9, lineTotal.toFixed(2));
+    y -= 16;
+    cmds.push('0.85 0.85 0.85 RG');
+    hLine(y + 6, 0.3);
+    cmds.push('0 0 0 RG');
+  }
+
+  y -= 12;
+  hLine(y, 0.8);
+  y -= 18;
+
+  // Totals section
+  textLine(360, y, 9.5, 'Subtotal:', false);
+  textLine(475, y, 9.5, `INR ${subtotal.toFixed(2)}`, false);
+  y -= 15;
+
+  if (discount > 0) {
+    textLine(320, y, 9.5, `${input.discountLabel || 'Discount'}:`, false);
+    textLine(470, y, 9.5, `-INR ${discount.toFixed(2)}`, false);
+    y -= 15;
+  }
+
+  if (gstPercent > 0) {
+    textLine(360, y, 9.5, `GST (${gstPercent}%):`, false);
+    textLine(475, y, 9.5, `INR ${gstAmount.toFixed(2)}`, false);
+    y -= 15;
+  }
+
+  cmds.push('0.06 0.45 0.35 rg 345 ' + (y - 6) + ' 210 22 re f 1 1 1 rg');
+  textLine(355, y + 1, 11, 'TOTAL PAYABLE:', true);
+  textLine(470, y + 1, 11, `INR ${grandTotal.toFixed(2)}`, true);
+  cmds.push('0 0 0 rg');
+  y -= 34;
+
+  // Notes & validity
+  textLine(40, y, 9.5, `Validity: This quotation is valid for ${validDays} days from ${dateStr}.`, true);
+  y -= 15;
+  if (input.notes) {
+    const noteChunks = input.notes.match(/.{1,85}(\s|$)/g) || [input.notes];
+    for (const chunk of noteChunks.slice(0, 4)) {
+      textLine(40, y, 9, chunk.trim());
+      y -= 13;
+    }
+  }
+
+  textLine(40, 45, 8, `Generated by ${input.businessName} via BisbBot Automated Quotation Desk.`);
+
+  const streamContent = cmds.join('\n');
+  const objects: string[] = [
+    '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+    '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
+    '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >> endobj',
+    '4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj',
+    '5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> endobj',
+    `6 0 obj << /Length ${Buffer.byteLength(streamContent, 'utf8')} >> stream\n${streamContent}\nendstream endobj`,
+  ];
+
+  let pdf = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  for (const obj of objects) {
+    offsets.push(Buffer.byteLength(pdf, 'utf8'));
+    pdf += obj + '\n';
+  }
+  const xrefPos = Buffer.byteLength(pdf, 'utf8');
+  pdf += `xref\n0 ${objects.length + 1}\n`;
+  pdf += '0000000000 65535 f \n';
+  for (let i = 1; i < offsets.length; i++) {
+    pdf += String(offsets[i]!).padStart(10, '0') + ' 00000 n \n';
+  }
+  pdf += `trailer << /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
+
+  return Buffer.from(pdf, 'utf8');
+}

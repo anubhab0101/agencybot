@@ -294,12 +294,91 @@ export const SEND_MEDIA_ASSET_TOOL: ToolDefinition = {
   },
 };
 
+export const RESCHEDULE_APPOINTMENT_TOOL: ToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'reschedule_appointment',
+    description:
+      'Reschedule an existing confirmed/pending appointment to a new date and time.',
+    parameters: {
+      type: 'object',
+      properties: {
+        appointmentId: {
+          type: 'string',
+          description: 'Optional appointment ID or short Ref ID. If omitted, reschedules the customer latest active appointment.',
+        },
+        newStartTime: {
+          type: 'string',
+          description: 'ISO-8601 formatted new start date and time (e.g. 2027-01-03T11:00:00+05:30).',
+        },
+        newEndTime: {
+          type: 'string',
+          description: 'Optional ISO-8601 formatted new end date and time. Defaults to 1 hour after start.',
+        },
+        reason: {
+          type: 'string',
+          description: 'Optional reason for rescheduling.',
+        },
+      },
+      required: ['newStartTime'],
+    },
+  },
+};
+
+export const CANCEL_APPOINTMENT_TOOL: ToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'cancel_appointment',
+    description:
+      'Cancel an existing confirmed/pending appointment for this customer.',
+    parameters: {
+      type: 'object',
+      properties: {
+        appointmentId: {
+          type: 'string',
+          description: 'Optional appointment ID or short Ref ID. If omitted, cancels the customer latest active appointment.',
+        },
+        reason: {
+          type: 'string',
+          description: 'Optional cancellation reason.',
+        },
+      },
+    },
+  },
+};
+
+export const GENERATE_UPI_PAYMENT_TOOL: ToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'generate_upi_payment',
+    description:
+      'Generate a dynamic UPI payment QR code and tappable payment link using the business saved UPI ID for a specific agreed amount.',
+    parameters: {
+      type: 'object',
+      properties: {
+        amount: {
+          type: 'number',
+          description: 'Exact payment amount in INR (positive number).',
+        },
+        note: {
+          type: 'string',
+          description: 'Short payment description/reference (e.g. "Order payment" or "Booking advance").',
+        },
+      },
+      required: ['amount'],
+    },
+  },
+};
+
 export const ALL_TOOLS: ToolDefinition[] = [
   APPOINTMENT_BOOKING_TOOL,
+  RESCHEDULE_APPOINTMENT_TOOL,
+  CANCEL_APPOINTMENT_TOOL,
   CHECK_AVAILABILITY_TOOL,
   ORDER_PLACEMENT_TOOL,
   PRODUCT_LOOKUP_TOOL,
   PRICE_QUOTE_TOOL,
+  GENERATE_UPI_PAYMENT_TOOL,
   LEAD_CAPTURE_TOOL,
   SEND_MEDIA_ASSET_TOOL,
   HUMAN_HANDOFF_TOOL,

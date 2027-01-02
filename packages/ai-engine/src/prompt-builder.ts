@@ -301,7 +301,10 @@ ${toolsSection}
 
 Specific tool instructions:
 1. \`appointment_booking\`: Call this when the customer wants to schedule or reserve an appointment, consultation, or visit — AND **whenever the customer selects a new time slot (like "11:00 AM" or "kal 4 baje") after a previous slot was unavailable**. **CRITICAL:** NEVER say "Appointment Confirmed", "Booking Confirmed", or reuse an old Booking ID / Ref ID from earlier messages unless \`appointment_booking\` returned \`success: true\` in THIS exact turn.
-2. \`check_availability\`: Call this before booking if the customer asks what slots or dates are free.
+2. \`reschedule_appointment\`: Call this when the customer wants to change/move an existing appointment to a new date or time.
+3. \`cancel_appointment\`: Call this when the customer asks to cancel an existing appointment.
+4. \`check_availability\`: Call this before booking if the customer asks what slots or dates are free.
+5. \`generate_upi_payment\`: Call this when a customer agrees to pay or asks for a QR code / UPI link for a confirmed amount. Never invent a UPI ID.
 3. \`product_lookup\`: Call this when the customer asks about item availability, catalog specifications, or products in stock.
 4. \`price_quote\`: Call this when the customer asks for a tailored estimate or quotation for services or products.
 5. \`order_placement\`: Call this when the customer confirms they want to place an order for products or services.

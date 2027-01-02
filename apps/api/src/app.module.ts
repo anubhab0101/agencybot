@@ -13,6 +13,7 @@ import { ConversationsModule } from './modules/conversations/conversations.modul
 import { SubscriptionsModule } from './modules/subscriptions/subscriptions.module';
 import { KnowledgeModule } from './modules/knowledge/knowledge.module';
 import { MessagingModule } from './modules/messaging/messaging.module';
+import { AutomationModule } from './modules/automation/automation.module';
 import { TenantContextMiddleware } from './common/middleware/tenant-context.middleware';
 import { RateLimiterGuard } from './common/guards/rate-limiter.guard';
 import { AppController } from './app.controller';
@@ -67,6 +68,7 @@ import { KeepAliveService } from './keep-alive.service';
     SubscriptionsModule,
     KnowledgeModule,
     MessagingModule,
+    AutomationModule,
   ],
   controllers: [AppController],
   providers: [
@@ -86,6 +88,7 @@ export class AppModule implements NestModule {
         { path: 'auth/register', method: RequestMethod.POST },
         { path: 'auth/refresh', method: RequestMethod.POST },
         { path: 'health', method: RequestMethod.GET },
+        { path: 'onboarding/(.*)', method: RequestMethod.ALL },
         { path: 'webhooks/(.*)', method: RequestMethod.ALL },
       )
       .forRoutes('*');

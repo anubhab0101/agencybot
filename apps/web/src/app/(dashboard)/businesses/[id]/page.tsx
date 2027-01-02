@@ -93,6 +93,8 @@ function BusinessDetailContent() {
   const [address, setAddress] = React.useState('');
   const [phone, setPhone] = React.useState('');
   const [email, setEmail] = React.useState('');
+  const [upiId, setUpiId] = React.useState('');
+  const [gstin, setGstin] = React.useState('');
   const [timezone, setTimezone] = React.useState('America/New_York');
   const [operatingHours, setOperatingHours] = React.useState<Record<string, BusinessOperatingHours>>({});
 
@@ -142,6 +144,8 @@ function BusinessDetailContent() {
       setAddress(business.address);
       setPhone(business.phone);
       setEmail(business.email);
+      setUpiId(business.upiId || '');
+      setGstin(business.gstin || '');
       setTimezone(business.timezone);
       setOperatingHours(business.operatingHours);
 
@@ -234,6 +238,8 @@ function BusinessDetailContent() {
         address,
         phone,
         email,
+        upiId: upiId.trim(),
+        gstin: gstin.trim(),
         timezone,
         operatingHours: operatingHours as unknown as typeof business.operatingHours,
         aiPersona: {
@@ -562,6 +568,29 @@ function BusinessDetailContent() {
                       <option value="Asia/Dubai">Gulf Standard Time (Dubai)</option>
                       <option value="Asia/Kolkata">India Standard Time (IST)</option>
                     </Select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      UPI ID (for dynamic QR payments)
+                    </label>
+                    <Input
+                      value={upiId}
+                      onChange={(e) => setUpiId(e.target.value)}
+                      placeholder="yourname@upi (leave blank to disable QR)"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      GSTIN (optional, shown on quotation PDFs)
+                    </label>
+                    <Input
+                      value={gstin}
+                      onChange={(e) => setGstin(e.target.value)}
+                      placeholder="22AAAAA0000A1Z5"
+                    />
                   </div>
                 </div>
               </CardContent>

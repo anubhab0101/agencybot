@@ -10,6 +10,7 @@ import {
   BookOpen,
   CreditCard,
   Radio,
+  TrendingUp,
   Settings,
   Bot,
   AlertTriangle,
@@ -39,6 +40,11 @@ const navItems = [
     name: 'Knowledge Base',
     href: '/knowledge',
     icon: BookOpen,
+  },
+  {
+    name: 'Growth & Auto',
+    href: '/growth',
+    icon: TrendingUp,
   },
   {
     name: 'Subscriptions',

@@ -101,8 +101,18 @@ export class MediaHandler {
       }
     }
 
-    // 2. Audio / Voice Note handling
+    // 2. Audio / Voice Note handling (Telegram TinyASR web/API -> Groq Whisper -> OpenAI Whisper -> deferral)
     if (contentType === 'AUDIO') {
+      const transcript = await this.transcribeAudioMessage(media?.url, media?.mimeType);
+      if (transcript) {
+        this.logger.log(`Voice note transcribed (${transcript.length} chars) for ${message.senderExternalId}`);
+        return {
+          processedText: `[Customer voice note]: "${transcript}"`,
+          requiresDeferral: false,
+          notifyAdmin: false,
+        };
+      }
+
       const deferralMessage =
         'Thank you for sharing your audio message! Our team has received it and will listen to it shortly. In the meantime, please feel free to type your question here.';
 
@@ -187,5 +197,99 @@ export class MediaHandler {
       requiresDeferral: false,
       notifyAdmin: false,
     };
+  }
+
+  /**
+   * Transcribes inbound WhatsApp/IG voice notes using:
+   * 1) Telegram TinyASR web/cloud endpoint (TINYASR_API_URL, optional TINYASR_API_KEY)
+   *    from https://github.com/dkaraush/tinyasr
+   * 2) Groq Whisper (GROQ_API_KEY -> whisper-large-v3-turbo)
+   * 3) OpenAI Whisper (OPENAI_API_KEY -> whisper-1)
+   */
+  private async transcribeAudioMessage(
+    audioUrl?: string,
+    mimeType?: string,
+  ): Promise<string | null> {
+    if (!audioUrl) return null;
+
+    const tinyAsrUrl = (process.env.TINYASR_API_URL || '').trim();
+    const tinyAsrKey = (process.env.TINYASR_API_KEY || '').trim();
+    const groqKey = (process.env.GROQ_API_KEY || '').trim();
+    const openAiKey = (process.env.OPENAI_API_KEY || '').trim();
+
+    if (!tinyAsrUrl && !groqKey && !openAiKey) {
+      return null;
+    }
+
+    let audioBuffer: Buffer | null = null;
+    if (audioUrl.startsWith('/uploads/')) {
+      const uploadsRoot = path.resolve(process.cwd(), 'uploads');
+      const resolvedPath = path.resolve(process.cwd(), audioUrl.replace(/^\/+/, ''));
+      if (resolvedPath.startsWith(uploadsRoot) && fs.existsSync(resolvedPath)) {
+        audioBuffer = fs.readFileSync(resolvedPath);
+      }
+    } else if (/^https:\/\//i.test(audioUrl)) {
+      try {
+        const res = await fetch(audioUrl, { signal: AbortSignal.timeout(15_000) });
+        if (res.ok) audioBuffer = Buffer.from(await res.arrayBuffer());
+      } catch {
+        return null;
+      }
+    }
+
+    if (!audioBuffer || audioBuffer.length === 0) return null;
+    const cleanMime = (mimeType || 'audio/ogg').split(';')[0]!.trim();
+    const ext = cleanMime.includes('mp4') || cleanMime.includes('m4a') ? 'm4a' : cleanMime.includes('mpeg') ? 'mp3' : 'ogg';
+
+    const tryPost = async (url: string, apiKey: string, model?: string) => {
+      const form = new FormData();
+      form.append('file', new Blob([new Uint8Array(audioBuffer!)], { type: cleanMime }), `voice.${ext}`);
+      if (model) form.append('model', model);
+      const headers: Record<string, string> = {};
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: form,
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as { text?: string; transcript?: string };
+      return (data.text || data.transcript || '').trim() || null;
+    };
+
+    if (tinyAsrUrl) {
+      try {
+        const text = await tryPost(tinyAsrUrl, tinyAsrKey, process.env.TINYASR_MODEL || undefined);
+        if (text) return text;
+      } catch (err: any) {
+        this.logger.warn(`TinyASR transcription failed (${err?.message}); trying fallback STT.`);
+      }
+    }
+    if (groqKey) {
+      try {
+        const text = await tryPost(
+          'https://api.groq.com/openai/v1/audio/transcriptions',
+          groqKey,
+          'whisper-large-v3-turbo',
+        );
+        if (text) return text;
+      } catch (err: any) {
+        this.logger.warn(`Groq Whisper transcription failed (${err?.message}).`);
+      }
+    }
+    if (openAiKey) {
+      try {
+        const text = await tryPost(
+          'https://api.openai.com/v1/audio/transcriptions',
+          openAiKey,
+          'whisper-1',
+        );
+        if (text) return text;
+      } catch (err: any) {
+        this.logger.warn(`OpenAI Whisper transcription failed (${err?.message}).`);
+      }
+    }
+    return null;
   }
 }

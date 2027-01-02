@@ -44,6 +44,8 @@ export interface Business {
   address: string;
   phone: string;
   email: string;
+  upiId?: string;
+  gstin?: string;
   timezone: string;
   status: 'ACTIVE' | 'PAUSED' | 'TRIAL';
   operatingHours: {

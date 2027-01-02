@@ -26,7 +26,9 @@ pnpm-debug.log*
 .env.development
 .env.test
 .env.production
+.env.aws
 !.env.example
+!.env.aws.example
 
 # Private WhatsApp state and customer media (repo-root or API working directory)
 /sessions/

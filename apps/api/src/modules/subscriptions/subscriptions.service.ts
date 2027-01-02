@@ -16,7 +16,7 @@ import {
 } from '../../common/types';
 
 const BILLING_CYCLE_DAYS: Record<BillingCycle, number> = {
-  TRIAL: 30, // 1 month free trial
+  TRIAL: 7, // 7-day free trial
   MONTHLY: 30,
   QUARTERLY: 90,
   HALF_YEARLY: 180,

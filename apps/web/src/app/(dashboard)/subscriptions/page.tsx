@@ -548,7 +548,7 @@ export default function SubscriptionsPage() {
                               }
                               className="h-8 text-xs w-36"
                             >
-                              <option value="TRIAL">1-Month Free Trial</option>
+                              <option value="TRIAL">7-Day Free Trial</option>
                               <option value="MONTHLY">Monthly (30d)</option>
                               <option value="QUARTERLY">Quarterly (3m)</option>
                               <option value="HALF_YEARLY">6 Months (180d)</option>
@@ -557,7 +557,7 @@ export default function SubscriptionsPage() {
                           ) : (
                             <Badge variant="outline" size="sm">
                               {sub.billingCycle === 'TRIAL'
-                                ? '1M Free Trial'
+                                ? '7D Free Trial'
                                 : sub.billingCycle === 'HALF_YEARLY'
                                   ? '6 Months'
                                   : sub.billingCycle}

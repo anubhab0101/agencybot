@@ -32,6 +32,10 @@ export class ToolExecutor {
       switch (toolName) {
         case 'appointment_booking':
           return await this.executeAppointmentBooking(args, context);
+        case 'reschedule_appointment':
+          return await this.executeRescheduleAppointment(args, context);
+        case 'cancel_appointment':
+          return await this.executeCancelAppointment(args, context);
         case 'check_availability':
           return await this.executeCheckAvailability(args, context);
         case 'order_placement':
@@ -40,6 +44,8 @@ export class ToolExecutor {
           return await this.executeProductLookup(args, context);
         case 'price_quote':
           return await this.executePriceQuote(args, context);
+        case 'generate_upi_payment':
+          return await this.executeGenerateUpiPayment(args, context);
         case 'lead_capture':
           return await this.executeLeadCapture(args, context);
         case 'send_media_asset':
@@ -50,7 +56,7 @@ export class ToolExecutor {
           return {
             toolName,
             success: false,
-            message: `Unknown tool name: "${toolName}". Available tools: appointment_booking, check_availability, order_placement, product_lookup, price_quote, lead_capture, send_media_asset, human_handoff.`,
+            message: `Unknown tool name: "${toolName}". Available tools: appointment_booking, reschedule_appointment, cancel_appointment, check_availability, order_placement, product_lookup, price_quote, generate_upi_payment, lead_capture, send_media_asset, human_handoff.`,
           };
       }
     } catch (error) {
@@ -1043,7 +1049,188 @@ export class ToolExecutor {
           assets: preparedAssets,
           ...preparedAssets[0],
         },
-        message: `Prepared ${preparedAssets.length} file(s). The system will send them silently without captions or announcement text.`,
+      message: `Prepared ${preparedAssets.length} file(s). The system will send them silently without captions or announcement text.`,
+    };
+  }
+
+  /**
+   * 9. Reschedule an existing appointment
+   */
+  private async executeRescheduleAppointment(
+    args: Record<string, any>,
+    context: ToolExecutionContext,
+  ): Promise<ToolExecutionResult> {
+    const rawId = typeof args.appointmentId === 'string' ? args.appointmentId.trim().replace(/^#/, '') : '';
+    const newStart = new Date(args.newStartTime);
+    const newEnd = args.newEndTime
+      ? new Date(args.newEndTime)
+      : new Date(newStart.getTime() + 60 * 60 * 1000);
+    const reason = typeof args.reason === 'string' ? args.reason.trim() : '';
+
+    if (isNaN(newStart.getTime()) || isNaN(newEnd.getTime()) || newEnd <= newStart) {
+      return {
+        toolName: 'reschedule_appointment',
+        success: false,
+        message: 'Please provide a valid future date and time to reschedule.',
       };
+    }
+
+    const candidates: any[] = await context.db.appointment.findMany({
+      where: {
+        businessId: context.businessId,
+        status: { in: ['CONFIRMED', 'PENDING'] },
+        ...(context.contactId && !rawId ? { contactId: context.contactId } : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 10,
+    });
+
+    const target = rawId
+      ? candidates.find(
+          (a) =>
+            a.id === rawId ||
+            a.id.toUpperCase().startsWith(rawId.toUpperCase()) ||
+            a.id.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().startsWith(rawId.toUpperCase()),
+        )
+      : candidates[0];
+
+    if (!target) {
+      return {
+        toolName: 'reschedule_appointment',
+        success: false,
+        message: 'No active appointment found to reschedule.',
+      };
+    }
+
+    const updated = await context.db.appointment.update({
+      where: { id: target.id },
+      data: {
+        appointmentDate: newStart,
+        startTime: newStart,
+        endTime: newEnd,
+        status: 'CONFIRMED',
+        notes: reason
+          ? [target.notes, `Rescheduled: ${reason}`].filter(Boolean).join(' | ')
+          : target.notes,
+      },
+    });
+
+    return {
+      toolName: 'reschedule_appointment',
+      success: true,
+      data: updated,
+      message: `Appointment ${target.id} rescheduled to ${newStart.toISOString()}.`,
+    };
+  }
+
+  /**
+   * 10. Cancel an existing appointment
+   */
+  private async executeCancelAppointment(
+    args: Record<string, any>,
+    context: ToolExecutionContext,
+  ): Promise<ToolExecutionResult> {
+    const rawId = typeof args.appointmentId === 'string' ? args.appointmentId.trim().replace(/^#/, '') : '';
+    const reason = typeof args.reason === 'string' ? args.reason.trim() : '';
+
+    const candidates: any[] = await context.db.appointment.findMany({
+      where: {
+        businessId: context.businessId,
+        status: { in: ['CONFIRMED', 'PENDING'] },
+        ...(context.contactId && !rawId ? { contactId: context.contactId } : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 10,
+    });
+
+    const target = rawId
+      ? candidates.find(
+          (a) =>
+            a.id === rawId ||
+            a.id.toUpperCase().startsWith(rawId.toUpperCase()) ||
+            a.id.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().startsWith(rawId.toUpperCase()),
+        )
+      : candidates[0];
+
+    if (!target) {
+      return {
+        toolName: 'cancel_appointment',
+        success: false,
+        message: 'No active appointment found to cancel.',
+      };
+    }
+
+    const cancelled = await context.db.appointment.update({
+      where: { id: target.id },
+      data: {
+        status: 'CANCELLED',
+        notes: reason
+          ? [target.notes, `Cancelled: ${reason}`].filter(Boolean).join(' | ')
+          : target.notes,
+      },
+    });
+
+    return {
+      toolName: 'cancel_appointment',
+      success: true,
+      data: cancelled,
+      message: `Appointment ${target.id} has been cancelled.`,
+    };
+  }
+
+  /**
+   * 11. Generate dynamic UPI payment link + QR details from business.settings.upiId
+   */
+  private async executeGenerateUpiPayment(
+    args: Record<string, any>,
+    context: ToolExecutionContext,
+  ): Promise<ToolExecutionResult> {
+    const amount = Number(args.amount);
+    const note =
+      typeof args.note === 'string' && args.note.trim()
+        ? args.note.trim().slice(0, 60)
+        : 'Payment';
+
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 10_000_000) {
+      return {
+        toolName: 'generate_upi_payment',
+        success: false,
+        message: 'Please provide a valid positive payment amount in INR.',
+      };
+    }
+
+    const business = await context.db.business.findUnique({
+      where: { id: context.businessId },
+      select: { name: true, settings: true },
+    });
+    const settings = (business?.settings as Record<string, any>) || {};
+    const upiId = typeof settings.upiId === 'string' ? settings.upiId.trim() : '';
+
+    if (!upiId || !upiId.includes('@')) {
+      return {
+        toolName: 'generate_upi_payment',
+        success: false,
+        message:
+          'Business UPI ID is not configured yet. Let the customer know our team will share payment details shortly.',
+      };
+    }
+
+    const cleanAmount = amount.toFixed(2);
+    const payeeName = encodeURIComponent(String(business?.name || 'Business').trim());
+    const encodedNote = encodeURIComponent(note);
+    const upiLink = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${payeeName}&am=${cleanAmount}&cu=INR&tn=${encodedNote}`;
+
+    return {
+      toolName: 'generate_upi_payment',
+      success: true,
+      data: {
+        upiId,
+        businessName: business?.name || 'Business',
+        amount: Number(cleanAmount),
+        note,
+        upiLink,
+      },
+      message: `Prepared UPI payment QR and link for Rs ${cleanAmount}.`,
+    };
   }
 }

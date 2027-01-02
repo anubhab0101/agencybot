@@ -213,12 +213,16 @@ export const api = {
       data.address !== undefined ||
       data.phone !== undefined ||
       data.email !== undefined ||
+      data.upiId !== undefined ||
+      data.gstin !== undefined ||
       data.operatingHours !== undefined;
     const settings = hasSettings
       ? {
           ...(data.address !== undefined ? { address: data.address } : {}),
           ...(data.phone !== undefined ? { phone: data.phone } : {}),
           ...(data.email !== undefined ? { email: data.email } : {}),
+          ...(data.upiId !== undefined ? { upiId: data.upiId } : {}),
+          ...(data.gstin !== undefined ? { gstin: data.gstin } : {}),
           ...(data.operatingHours !== undefined ? { operatingHours: data.operatingHours } : {}),
           ...(data.aiPersona?.tone !== undefined ? { tone: data.aiPersona.tone } : {}),
           ...(data.aiPersona?.defaultLanguage !== undefined ? { defaultLanguage: data.aiPersona.defaultLanguage } : {}),
@@ -439,4 +443,126 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ status, note }),
     }),
+
+  // Growth & Automation (BisbBot v2)
+  getAnalytics: (businessId?: string) =>
+    fetchJson<{
+      followUpsEnabled: boolean;
+      dailySummaryEnabled: boolean;
+      upiId: string;
+      totalConversations: number;
+      aiResolvedCount: number;
+      aiResolutionRate: number;
+      totalAppointments: number;
+      totalOrders: number;
+      totalLeads: number;
+      peakHours: Array<{ hour: number; count: number }>;
+      topUnansweredQuestions: Array<{ question: string; count: number }>;
+    }>('/automation/analytics', { businessId }),
+  updateAutomationSettings: (
+    payload: { followUpsEnabled?: boolean; dailySummaryEnabled?: boolean; upiId?: string },
+    businessId?: string,
+  ) =>
+    fetchJson<{ success: boolean; followUpsEnabled: boolean; dailySummaryEnabled: boolean; upiId: string }>(
+      '/automation/settings',
+      { method: 'PATCH', body: JSON.stringify(payload), businessId },
+    ),
+  sendDailySummaryNow: (businessId?: string) =>
+    fetchJson<{ sent: boolean; reason?: string; summaryText?: string }>(
+      '/automation/daily-summary/send-now',
+      { method: 'POST', businessId },
+    ),
+  getBroadcastStatus: (businessId?: string) =>
+    fetchJson<{
+      campaigns: Array<{
+        id: string;
+        message: string;
+        status: string;
+        totalRecipients: number;
+        sentCount: number;
+        failedCount: number;
+        pendingCount: number;
+        dailyLimit: number;
+        sentToday: number;
+        createdAt: string;
+      }>;
+    }>('/automation/broadcasts', { businessId }),
+  startBroadcast: (
+    payload: {
+      message: string;
+      targetSegment?: 'LATEST' | 'OPEN' | 'RECENT_30D';
+      mediaUrl?: string;
+      mediaType?: 'IMAGE' | 'PDF';
+    },
+    businessId?: string,
+  ) =>
+    fetchJson<{
+      id: string;
+      status: string;
+      totalRecipients: number;
+      dailyLimit: number;
+      delaysSeconds: number[];
+    }>('/automation/broadcast', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      businessId,
+    }),
+  createOnboardingLink: (businessId?: string) =>
+    fetchJson<{ token: string; path: string; expiresAt: string }>(
+      '/automation/onboarding-link',
+      { method: 'POST', businessId },
+    ),
+
+  // Public Seller Onboarding Wizard (token-gated, no admin login)
+  onboardingGet: async (token: string) => {
+    const res = await fetch(`${API_BASE_URL}/onboarding/${encodeURIComponent(token)}`, { cache: 'no-store' });
+    const data = parseResponse(await res.text());
+    if (!res.ok) throw new ApiError(data?.message || 'Invalid or expired onboarding link', res.status);
+    return unwrapResponse<{
+      businessName: string;
+      description: string;
+      phone: string;
+      email: string;
+      upiId: string;
+      gstin: string;
+      whatsAppStatus: { connected: boolean; status: string; pairedNumber?: string | null };
+    }>(data);
+  },
+  onboardingSave: async (
+    token: string,
+    payload: {
+      description?: string;
+      phone?: string;
+      email?: string;
+      upiId?: string;
+      gstin?: string;
+      faqTitle?: string;
+      faqContent?: string;
+    },
+  ) => {
+    const res = await fetch(`${API_BASE_URL}/onboarding/${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = parseResponse(await res.text());
+    if (!res.ok) throw new ApiError(data?.message || 'Could not save details', res.status);
+    return unwrapResponse<{ success: boolean }>(data);
+  },
+  onboardingQr: async (token: string) => {
+    const res = await fetch(`${API_BASE_URL}/onboarding/${encodeURIComponent(token)}/whatsapp-qr`, {
+      method: 'POST',
+    });
+    const data = parseResponse(await res.text());
+    if (!res.ok) throw new ApiError(data?.message || 'Could not generate WhatsApp QR', res.status);
+    return unwrapResponse<{ qrCode: string | null; status: string }>(data);
+  },
+  onboardingStatus: async (token: string) => {
+    const res = await fetch(`${API_BASE_URL}/onboarding/${encodeURIComponent(token)}/whatsapp-status`, {
+      cache: 'no-store',
+    });
+    const data = parseResponse(await res.text());
+    if (!res.ok) throw new ApiError(data?.message || 'Could not check WhatsApp status', res.status);
+    return unwrapResponse<{ connected: boolean; status: string; pairedNumber?: string | null }>(data);
+  },
 };

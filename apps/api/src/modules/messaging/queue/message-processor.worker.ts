@@ -7,6 +7,8 @@ import { MediaHandler } from '../media-handler.js';
 import { RealtimeGateway } from '../../realtime/realtime.gateway.js';
 import { NormalizedMessage } from '../message-normalizer.js';
 import { WhatsAppService } from '../../channels/whatsapp.service.js';
+import { buildUpiPaymentLink, generateUpiQrBuffer } from '../../../common/utils/upi-payment.js';
+import { generateQuotationPdfBuffer } from '../../../common/utils/quotation-pdf.js';
 import { SubscriptionStatus } from '../../../common/types';
 import { MessageStatus } from '../../../common/types';
 import {
@@ -307,18 +309,24 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       : null;
     const toolSettingByName: Record<string, string> = {
       appointment_booking: 'appointmentBooking',
+      reschedule_appointment: 'appointmentBooking',
+      cancel_appointment: 'appointmentBooking',
       check_availability: 'appointmentBooking',
       order_placement: 'orders',
       product_lookup: 'productLookup',
       price_quote: 'quotes',
+      generate_upi_payment: 'quotes',
       lead_capture: 'leadCapture',
     };
     const configuredToolAliases: Record<string, string[]> = {
       appointment_booking: ['appointment_booking', 'book_appointment'],
+      reschedule_appointment: ['reschedule_appointment', 'appointment_booking', 'book_appointment'],
+      cancel_appointment: ['cancel_appointment', 'appointment_booking', 'book_appointment'],
       check_availability: ['check_availability', 'appointment_booking', 'book_appointment'],
       order_placement: ['order_placement'],
       product_lookup: ['product_lookup'],
       price_quote: ['price_quote', 'get_service_quote'],
+      generate_upi_payment: ['generate_upi_payment', 'price_quote', 'get_service_quote'],
       lead_capture: ['lead_capture', 'capture_lead'],
       send_media_asset: ['send_media_asset'],
       human_handoff: ['human_handoff'],
@@ -351,12 +359,18 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       message.channelType === 'WHATSAPP' &&
       (message.contentType !== 'IMAGE' || customerExplicitlyAsksForMedia);
 
+    const hasConfiguredUpi = Boolean(
+      typeof businessSettings.upiId === 'string' &&
+        businessSettings.upiId.trim().includes('@'),
+    );
+
     const enabledTools = business.agentConfig?.enableFunctionCalling === false
       ? []
       : ALL_TOOLS.filter((tool) => {
           const name = tool.function.name;
           if (name === 'human_handoff') return true;
           if (name === 'send_media_asset') return allowMediaCatalogThisTurn;
+          if (name === 'generate_upi_payment') return hasConfiguredUpi && message.channelType === 'WHATSAPP';
 
           const settingsKey = toolSettingByName[name];
           const businessToggle = settingsKey ? businessSettings.tools?.[settingsKey] : undefined;
@@ -490,8 +504,23 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       customerFallbackPhone: string;
       customerFallbackName: string;
       resultData?: unknown;
+      cardType?: 'BOOKED' | 'RESCHEDULED' | 'CANCELLED';
     } | null = null;
     let customerAppointmentCardText: string | null = null;
+    let pendingUpiQr: {
+      upiLink: string;
+      amount: number;
+      note: string;
+      businessName: string;
+      upiId: string;
+    } | null = null;
+    let pendingQuotationPdf: {
+      quoteId: string;
+      customerName: string;
+      customerPhone?: string;
+      items: Array<{ description: string; quantity: number; unitPrice: number; total?: number }>;
+      notes?: string;
+    } | null = null;
     const pendingMediaAssets: Array<{
       type: 'PDF' | 'IMAGE';
       title: string;
@@ -653,6 +682,7 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
               args: parsedArgs,
               customerFallbackName: conversation.contact?.name || message.senderName || 'Valued Customer',
               resultData: executionResult.data,
+              cardType: 'BOOKED',
             });
             pendingOwnerAppointmentAlert = {
               businessId,
@@ -663,7 +693,102 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
               customerFallbackPhone: conversation.contact?.phone || message.senderExternalId,
               customerFallbackName: conversation.contact?.name || message.senderName || 'Customer',
               resultData: executionResult.data,
+              cardType: 'BOOKED',
             };
+          }
+
+          if (toolCall.function.name === 'reschedule_appointment' && executionResult.success) {
+            customerAppointmentCardText = this.buildCustomerAppointmentCard({
+              businessName: business.name,
+              businessPhone: String(profileContact.phone || businessSettings.phone || ''),
+              timezone: business.timezone || 'Asia/Kolkata',
+              args: parsedArgs,
+              customerFallbackName: conversation.contact?.name || message.senderName || 'Valued Customer',
+              resultData: executionResult.data,
+              cardType: 'RESCHEDULED',
+            });
+            pendingOwnerAppointmentAlert = {
+              businessId,
+              businessName: business.name,
+              savedPhone: String(profileContact.phone || businessSettings.phone || ''),
+              timezone: business.timezone || 'Asia/Kolkata',
+              args: parsedArgs,
+              customerFallbackPhone: conversation.contact?.phone || message.senderExternalId,
+              customerFallbackName: conversation.contact?.name || message.senderName || 'Customer',
+              resultData: executionResult.data,
+              cardType: 'RESCHEDULED',
+            };
+          }
+
+          if (toolCall.function.name === 'cancel_appointment' && executionResult.success) {
+            customerAppointmentCardText = this.buildCustomerAppointmentCard({
+              businessName: business.name,
+              businessPhone: String(profileContact.phone || businessSettings.phone || ''),
+              timezone: business.timezone || 'Asia/Kolkata',
+              args: parsedArgs,
+              customerFallbackName: conversation.contact?.name || message.senderName || 'Valued Customer',
+              resultData: executionResult.data,
+              cardType: 'CANCELLED',
+            });
+            pendingOwnerAppointmentAlert = {
+              businessId,
+              businessName: business.name,
+              savedPhone: String(profileContact.phone || businessSettings.phone || ''),
+              timezone: business.timezone || 'Asia/Kolkata',
+              args: parsedArgs,
+              customerFallbackPhone: conversation.contact?.phone || message.senderExternalId,
+              customerFallbackName: conversation.contact?.name || message.senderName || 'Customer',
+              resultData: executionResult.data,
+              cardType: 'CANCELLED',
+            };
+          }
+
+          if (toolCall.function.name === 'generate_upi_payment' && executionResult.success) {
+            const upiData = (executionResult.data || {}) as Record<string, any>;
+            const amount = Number(upiData.amount || parsedArgs.amount || 0);
+            const upiId = String(upiData.upiId || businessSettings.upiId || '').trim();
+            if (upiId && amount > 0) {
+              const note = String(upiData.note || parsedArgs.note || 'Payment').trim();
+              const upiLink =
+                typeof upiData.upiLink === 'string' && upiData.upiLink.startsWith('upi://')
+                  ? upiData.upiLink
+                  : buildUpiPaymentLink({
+                      upiId,
+                      businessName: business.name,
+                      amount,
+                      note,
+                    });
+              pendingUpiQr = {
+                upiLink,
+                amount,
+                note,
+                businessName: business.name,
+                upiId,
+              };
+            }
+          }
+
+          if (
+            toolCall.function.name === 'price_quote' &&
+            executionResult.success &&
+            message.channelType === 'WHATSAPP'
+          ) {
+            const quoteData = (executionResult.data || {}) as Record<string, any>;
+            const items = Array.isArray(quoteData.items) ? quoteData.items : [];
+            if (items.length > 0) {
+              pendingQuotationPdf = {
+                quoteId: this.formatShortBookingRef(quoteData.id),
+                customerName: String(quoteData.customerName || conversation.contact?.name || 'Valued Customer'),
+                customerPhone: String(quoteData.customerPhone || conversation.contact?.phone || message.senderExternalId || ''),
+                items: items.map((it: any) => ({
+                  description: String(it.description || 'Item'),
+                  quantity: Number(it.quantity || 1),
+                  unitPrice: Number(it.unitPrice || 0),
+                  total: Number(it.subtotal ?? Number(it.quantity || 1) * Number(it.unitPrice || 0)),
+                })),
+                notes: quoteData.notes ? String(quoteData.notes) : undefined,
+              };
+            }
           }
 
           if (toolCall.function.name === 'send_media_asset' && executionResult.success) {
@@ -1031,6 +1156,68 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       }
     }
 
+    // Dispatch branded Quotation PDF if price_quote succeeded on WhatsApp.
+    if (pendingQuotationPdf && message.channelType === 'WHATSAPP') {
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const pdfBuffer = generateQuotationPdfBuffer({
+          quoteId: pendingQuotationPdf.quoteId,
+          businessName: business.name,
+          businessPhone: String(profileContact.phone || businessSettings.phone || ''),
+          businessEmail: String(profileContact.email || businessSettings.email || ''),
+          businessAddress: String(profile?.address || businessSettings.address || ''),
+          gstin: typeof businessSettings.gstin === 'string' ? businessSettings.gstin.trim() : undefined,
+          customerName: pendingQuotationPdf.customerName,
+          customerPhone: pendingQuotationPdf.customerPhone,
+          items: pendingQuotationPdf.items,
+          discountLabel:
+            typeof businessSettings.discountLabel === 'string'
+              ? businessSettings.discountLabel.trim()
+              : undefined,
+          discountAmount: Number(businessSettings.discountAmount || 0) || undefined,
+          gstPercent: Number(businessSettings.gstPercent || 0) || undefined,
+          notes: pendingQuotationPdf.notes,
+        });
+        const fileName = `Quotation_${pendingQuotationPdf.quoteId.replace(/[^a-zA-Z0-9_-]/g, '')}.pdf`;
+        await this.whatsAppService.sendDocumentBuffer(
+          businessId,
+          message.senderExternalId,
+          pdfBuffer,
+          fileName,
+          'application/pdf',
+          `Quotation ${pendingQuotationPdf.quoteId} - ${business.name}`,
+        );
+      } catch (err: any) {
+        this.logger.warn(`Failed to send quotation PDF: ${err?.message}`);
+      }
+    }
+
+    // Dispatch dynamic UPI Payment QR + tappable link if generate_upi_payment succeeded.
+    if (pendingUpiQr && message.channelType === 'WHATSAPP') {
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const qrBuffer = await generateUpiQrBuffer(pendingUpiQr.upiLink);
+        const caption = [
+          `*${pendingUpiQr.businessName}*`,
+          `Amount: *Rs ${pendingUpiQr.amount.toFixed(2)}*`,
+          `UPI ID: ${pendingUpiQr.upiId}`,
+          pendingUpiQr.note ? `Note: ${pendingUpiQr.note}` : '',
+          '',
+          `Tap to pay: ${pendingUpiQr.upiLink}`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+        await this.whatsAppService.sendImageBuffer(
+          businessId,
+          message.senderExternalId,
+          qrBuffer,
+          caption,
+        );
+      } catch (err: any) {
+        this.logger.warn(`Failed to send UPI QR image: ${err?.message}`);
+      }
+    }
+
     return {
       success: true,
       conversationId,
@@ -1269,41 +1456,63 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
     args: Record<string, any>;
     customerFallbackName: string;
     resultData?: unknown;
+    cardType?: 'BOOKED' | 'RESCHEDULED' | 'CANCELLED';
   }): string {
     const data = (params.resultData || {}) as Record<string, any>;
-    const customerName = params.args.customerName || params.customerFallbackName;
-    const service = params.args.serviceName || params.args.service || 'Consultation';
+    const cardType = params.cardType || 'BOOKED';
+    const customerName = params.args.customerName || data.customerName || params.customerFallbackName;
+    const service = params.args.serviceName || params.args.service || data.service || 'Consultation';
     const { dateLabel, timeLabel } = this.formatAppointmentDateTime(
-      data.startTime || params.args.startTime,
+      data.startTime || params.args.newStartTime || params.args.startTime,
       params.timezone,
     );
     const shortRef = this.formatShortBookingRef(data.appointmentId || data.id);
     const bookingId = this.formatOpaqueBookingId(
-      data.startTime || params.args.startTime,
+      data.startTime || params.args.newStartTime || params.args.startTime,
       data.appointmentId || data.id,
       params.timezone,
     );
     const contactLine = params.businessPhone ? `▸ *Support:* ${params.businessPhone}` : '';
+    const headerLabel =
+      cardType === 'RESCHEDULED'
+        ? '│  🔄 *RESCHEDULED*   │'
+        : cardType === 'CANCELLED'
+          ? '│   ❌ *CANCELLED*    │'
+          : '│  ✅ *BOOKING FIXED*  │';
+    const introText =
+      cardType === 'RESCHEDULED'
+        ? 'Your appointment has been updated to the new slot below.'
+        : cardType === 'CANCELLED'
+          ? 'Your appointment has been cancelled as requested.'
+          : 'Your appointment has been officially scheduled. Please keep this confirmation for reference.';
+    const statusText =
+      cardType === 'RESCHEDULED'
+        ? 'Rescheduled'
+        : cardType === 'CANCELLED'
+          ? 'Cancelled'
+          : 'Confirmed';
 
     return [
       '╭────────────────────╮',
-      '│  ✅ *BOOKING FIXED*  │',
+      headerLabel,
       '╰────────────────────╯',
       `_${params.businessName}_`,
       '',
       `Hello *${customerName}*,`,
-      'Your appointment has been officially scheduled. Please keep this confirmation for reference.',
+      introText,
       '',
       `▸ *Ref ID:* \`${shortRef}\``,
       `▸ *Booking ID:* \`${bookingId}\``,
       `▸ *Service:* ${service}`,
       `▸ *Date:* ${dateLabel}`,
       `▸ *Time:* ${timeLabel}`,
-      `▸ *Status:* Confirmed`,
+      `▸ *Status:* ${statusText}`,
       contactLine,
       '',
       '───────────────',
-      '_Reply here anytime to reschedule or cancel._',
+      cardType === 'CANCELLED'
+        ? '_Reply here anytime to book a new slot._'
+        : '_Reply here anytime to reschedule or cancel._',
       `_${params.businessName} • Automated Booking Desk_`,
     ]
       .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
@@ -1377,6 +1586,7 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
     customerFallbackPhone: string;
     customerFallbackName: string;
     resultData?: unknown;
+    cardType?: 'BOOKED' | 'RESCHEDULED' | 'CANCELLED';
   }) {
     try {
       const targetDigits = this.resolveBusinessWhatsAppDigits(
@@ -1391,24 +1601,39 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       }
 
       const data = (params.resultData || {}) as Record<string, any>;
-      const customerName = params.args.customerName || params.customerFallbackName;
-      const customerPhone = params.args.customerPhone || params.customerFallbackPhone;
-      const service = params.args.serviceName || params.args.service || 'Consultation';
+      const cardType = params.cardType || 'BOOKED';
+      const customerName = params.args.customerName || data.customerName || params.customerFallbackName;
+      const customerPhone = params.args.customerPhone || data.customerPhone || params.customerFallbackPhone;
+      const service = params.args.serviceName || params.args.service || data.service || 'Consultation';
       const { dateLabel, timeLabel } = this.formatAppointmentDateTime(
-        data.startTime || params.args.startTime,
+        data.startTime || params.args.newStartTime || params.args.startTime,
         params.timezone,
       );
       const shortRef = this.formatShortBookingRef(data.appointmentId || data.id);
       const bookingId = this.formatOpaqueBookingId(
-        data.startTime || params.args.startTime,
+        data.startTime || params.args.newStartTime || params.args.startTime,
         data.appointmentId || data.id,
         params.timezone,
       );
-      const notesLine = params.args.notes ? `▸ *Notes:* ${params.args.notes}` : '';
+      const notesLine = params.args.notes || params.args.reason
+        ? `▸ *Notes:* ${params.args.notes || params.args.reason}`
+        : '';
+      const headerLabel =
+        cardType === 'RESCHEDULED'
+          ? '│  🔄 *RESCHEDULED*   │'
+          : cardType === 'CANCELLED'
+            ? '│   ❌ *CANCELLED*    │'
+            : '│   🔔 *NEW BOOKING*   │';
+      const statusText =
+        cardType === 'RESCHEDULED'
+          ? 'Rescheduled'
+          : cardType === 'CANCELLED'
+            ? 'Cancelled'
+            : 'Confirmed';
 
       const alertText = [
         '╭────────────────────╮',
-        '│   🔔 *NEW BOOKING*   │',
+        headerLabel,
         '╰────────────────────╯',
         `_${params.businessName}_`,
         '',
@@ -1419,7 +1644,7 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
         `▸ *Service:* ${service}`,
         `▸ *Date:* ${dateLabel}`,
         `▸ *Time:* ${timeLabel}`,
-        `▸ *Status:* Confirmed`,
+        `▸ *Status:* ${statusText}`,
         notesLine,
         '',
         '───────────────',

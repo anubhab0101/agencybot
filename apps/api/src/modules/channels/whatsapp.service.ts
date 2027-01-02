@@ -1714,6 +1714,54 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     return { success: true, messageId: result?.key?.id, fileName, mimetype, timestamp: new Date() };
   }
 
+  async sendImageBuffer(
+    businessId: string,
+    number: string,
+    buffer: Buffer,
+    caption?: string,
+    mimetype = 'image/png',
+  ) {
+    const session = this.sessions.get(this.getSessionKey(businessId));
+    if (!session?.socket || session.socket.status !== 'open') {
+      throw new ServiceUnavailableException(
+        'WhatsApp is not connected. Please scan the QR code first.',
+      );
+    }
+    const cleanNumber = number.includes('@') ? number : `${number}@s.whatsapp.net`;
+    const result = await session.socket.sendMessage(cleanNumber, {
+      image: buffer,
+      mimetype,
+      caption,
+    });
+    this.trackBotSentMessageId(result?.key?.id);
+    return { success: true, messageId: result?.key?.id, timestamp: new Date() };
+  }
+
+  async sendDocumentBuffer(
+    businessId: string,
+    number: string,
+    buffer: Buffer,
+    fileName: string,
+    caption?: string,
+    mimetype = 'application/pdf',
+  ) {
+    const session = this.sessions.get(this.getSessionKey(businessId));
+    if (!session?.socket || session.socket.status !== 'open') {
+      throw new ServiceUnavailableException(
+        'WhatsApp is not connected. Please scan the QR code first.',
+      );
+    }
+    const cleanNumber = number.includes('@') ? number : `${number}@s.whatsapp.net`;
+    const result = await session.socket.sendMessage(cleanNumber, {
+      document: buffer,
+      mimetype,
+      fileName,
+      caption,
+    });
+    this.trackBotSentMessageId(result?.key?.id);
+    return { success: true, messageId: result?.key?.id, fileName, timestamp: new Date() };
+  }
+
   async requestPairingCode(businessId: string, phoneNumber: string) {
     let digits = phoneNumber.replace(/\D/g, '');
     if (digits.length === 10) {
