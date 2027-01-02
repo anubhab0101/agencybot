@@ -62,6 +62,30 @@ export function mapBusiness(raw: any): Business {
             fileName: item.fileName ? String(item.fileName) : undefined,
           }))
       : [],
+    salesMode: String(settings.salesMode || '').toUpperCase() === 'SALES_CLOSER' ? 'SALES_CLOSER' : 'STANDARD',
+    sampleChats: Array.isArray(settings.sampleChats)
+      ? settings.sampleChats
+          .filter((item: any) => item && (item.customerMessage || item.staffReply))
+          .map((item: any, idx: number) => ({
+            id: String(item.id || `sample-${idx}`),
+            label: item.label ? String(item.label) : undefined,
+            customerMessage: String(item.customerMessage || ''),
+            staffReply: String(item.staffReply || ''),
+          }))
+      : [],
+    wonChats: Array.isArray(settings.wonChats)
+      ? settings.wonChats
+          .filter((item: any) => item && typeof item.snippet === 'string')
+          .map((item: any, idx: number) => ({
+            id: String(item.id || `won-${idx}`),
+            conversationId: String(item.conversationId || ''),
+            trigger: (['MANUAL_WON', 'ORDER', 'APPOINTMENT'].includes(String(item.trigger))
+              ? String(item.trigger)
+              : 'MANUAL_WON') as 'MANUAL_WON' | 'ORDER' | 'APPOINTMENT',
+            snippet: String(item.snippet),
+            capturedAt: String(item.capturedAt || new Date().toISOString()),
+          }))
+      : [],
     channels: {
       whatsapp: {
         id: whatsapp?.id,

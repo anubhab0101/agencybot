@@ -44,7 +44,7 @@ import {
   DialogFooter,
 } from '@/ui/Dialog';
 import { Alert } from '@/ui/Alert';
-import { BusinessMediaAsset, BusinessOperatingHours, BusinessTone } from '@/types';
+import { BusinessMediaAsset, BusinessOperatingHours, BusinessTone, SampleChatExample } from '@/types';
 import { readSession } from '@/lib/session';
 import { BusinessDetailSkeleton } from '@/ui/Skeleton';
 
@@ -114,6 +114,11 @@ function BusinessDetailContent() {
   const [newAssetTitle, setNewAssetTitle] = React.useState('');
   const [newAssetType, setNewAssetType] = React.useState<'PDF' | 'IMAGE'>('PDF');
   const [newAssetUrl, setNewAssetUrl] = React.useState('');
+  const [salesMode, setSalesMode] = React.useState<'STANDARD' | 'SALES_CLOSER'>('STANDARD');
+  const [sampleChats, setSampleChats] = React.useState<SampleChatExample[]>([]);
+  const [newSampleLabel, setNewSampleLabel] = React.useState('');
+  const [newSampleCustomer, setNewSampleCustomer] = React.useState('');
+  const [newSampleReply, setNewSampleReply] = React.useState('');
 
   // Channels state
   const [isQrModalOpen, setIsQrModalOpen] = React.useState(false);
@@ -147,6 +152,8 @@ function BusinessDetailContent() {
 
       setTools(business.tools);
       setMediaCatalog(business.mediaCatalog || []);
+      setSalesMode(business.salesMode || 'STANDARD');
+      setSampleChats(business.sampleChats || []);
     }
   }, [business]);
 
@@ -237,6 +244,8 @@ function BusinessDetailContent() {
         },
         tools,
         mediaCatalog,
+        salesMode,
+        sampleChats,
       });
       setSaveSuccess(true);
       window.setTimeout(() => setSaveSuccess(false), 3000);
@@ -866,6 +875,132 @@ If user exhibits extreme frustration, requests medical or legal guarantees, or m
               </CardContent>
             </Card>
           </div>
+
+          {/* IndiaMART / Sales Closer Playbook & Winning Reference Chats */}
+          <Card className="border-slate-800 bg-slate-900/60">
+            <CardHeader>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <CardTitle className="text-base flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-emerald-400" />
+                    Sales Mode &amp; Winning Reference Chats
+                  </CardTitle>
+                  <CardDescription>
+                    Add up to 15 real customer → winning reply examples so the AI learns how you convince buyers and close deals (save with Save Configuration).
+                  </CardDescription>
+                </div>
+                <Select
+                  className="h-9 text-xs w-56"
+                  value={salesMode}
+                  onChange={(e) => setSalesMode(e.target.value as 'STANDARD' | 'SALES_CLOSER')}
+                >
+                  <option value="STANDARD">Standard Support Mode</option>
+                  <option value="SALES_CLOSER">Sales Closer (IndiaMART Mode)</option>
+                </Select>
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-4 text-xs">
+              <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
+                <Input
+                  placeholder="Label (optional, e.g. Rate objection / Bulk MOQ)"
+                  value={newSampleLabel}
+                  onChange={(e) => setNewSampleLabel(e.target.value)}
+                />
+                <Textarea
+                  rows={2}
+                  placeholder="Customer message (e.g. bhai rate zyada lag raha hai, MOQ kya hai?)"
+                  value={newSampleCustomer}
+                  onChange={(e) => setNewSampleCustomer(e.target.value)}
+                />
+                <Textarea
+                  rows={2}
+                  placeholder="Your winning reply (how you convinced them to buy)"
+                  value={newSampleReply}
+                  onChange={(e) => setNewSampleReply(e.target.value)}
+                />
+                <div className="flex justify-end">
+                  <Button
+                    type="button"
+                    variant="emerald"
+                    size="sm"
+                    disabled={sampleChats.length >= 15 || !newSampleCustomer.trim() || !newSampleReply.trim()}
+                    onClick={() => {
+                      setSampleChats((prev) => [
+                        ...prev,
+                        {
+                          id: `sample-${Date.now()}`,
+                          label: newSampleLabel.trim() || undefined,
+                          customerMessage: newSampleCustomer.trim(),
+                          staffReply: newSampleReply.trim(),
+                        },
+                      ]);
+                      setNewSampleLabel('');
+                      setNewSampleCustomer('');
+                      setNewSampleReply('');
+                    }}
+                  >
+                    Add Reference Chat ({sampleChats.length}/15)
+                  </Button>
+                </div>
+              </div>
+
+              {sampleChats.length > 0 && (
+                <div className="space-y-2">
+                  {sampleChats.map((chat) => (
+                    <div
+                      key={chat.id}
+                      className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-emerald-300">
+                          {chat.label || 'Reference Chat'}
+                        </span>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-6 text-[11px] text-rose-400 hover:text-rose-300"
+                          onClick={() =>
+                            setSampleChats((prev) => prev.filter((item) => item.id !== chat.id))
+                          }
+                        >
+                          Remove
+                        </Button>
+                      </div>
+                      <p className="text-slate-300"><strong className="text-slate-400">Customer:</strong> {chat.customerMessage}</p>
+                      <p className="text-emerald-100"><strong className="text-emerald-400">Reply:</strong> {chat.staffReply}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {(business.wonChats?.length || 0) > 0 && (
+                <div className="pt-2 border-t border-slate-800 space-y-2">
+                  <p className="text-xs font-semibold text-slate-200">
+                    Auto-Captured Won Sales Chats ({business.wonChats?.length})
+                  </p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {business.wonChats?.slice(0, 6).map((won) => (
+                      <div
+                        key={won.id}
+                        className="rounded-lg border border-emerald-500/20 bg-emerald-950/20 p-2.5 space-y-1"
+                      >
+                        <div className="flex items-center justify-between">
+                          <Badge variant="emerald" size="sm">{won.trigger}</Badge>
+                          <span className="text-[10px] text-slate-400">
+                            {new Date(won.capturedAt).toLocaleDateString()}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-300 whitespace-pre-wrap line-clamp-4">
+                          {won.snippet}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </CardContent>
+          </Card>
         </TabsContent>
 
         {/* TAB 3: Business Tools Toggle */}

@@ -45,6 +45,10 @@ services:
         value: https://integrate.api.nvidia.com/v1
       - key: NVIDIA_CHAT_MODEL
         value: nvidia/nemotron-3.5-lightning-30b-a3b
+      - key: NVIDIA_FAST_MODEL
+        value: nvidia/nemotron-3.5-lightning-30b-a3b
+      - key: NVIDIA_SMART_MODEL
+        value: nvidia/nemotron-3.5-super-vl-120b-a12b
       - key: NVIDIA_VL_MODEL
         value: nvidia/nemotron-3.5-super-vl-120b-a12b
       - key: NVIDIA_EMBEDDING_MODEL

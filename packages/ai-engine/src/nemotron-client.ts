@@ -28,6 +28,7 @@ export interface ToolDefinition {
 
 export interface GenerateTextOptions {
   messages: ChatMessage[];
+  model?: string;
   tools?: ToolDefinition[];
   toolChoice?: 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
   temperature?: number;
@@ -215,6 +216,8 @@ export class NemotronClient {
   private readonly client: OpenAI | null;
   private readonly hasApiKey: boolean;
   public readonly textModel: string;
+  public readonly fastModel: string;
+  public readonly smartModel: string;
   public readonly vlModel: string;
   public readonly embeddingModel: string;
 
@@ -236,6 +239,14 @@ export class NemotronClient {
       config.textModel ||
       process.env.NVIDIA_CHAT_MODEL ||
       'nvidia/nemotron-3.5-lightning-30b-a3b';
+
+    this.fastModel =
+      process.env.NVIDIA_FAST_MODEL ||
+      this.textModel;
+
+    this.smartModel =
+      process.env.NVIDIA_SMART_MODEL ||
+      'nvidia/nemotron-3.5-super-vl-120b-a12b';
 
     this.vlModel =
       config.vlModel ||
@@ -334,21 +345,23 @@ export class NemotronClient {
     return this.executeWithRetry('generateTextResponse', async () => {
       const {
         messages,
+        model,
         tools,
         toolChoice = 'auto',
         temperature = 0.3,
         maxTokens = 2048,
         topP = 0.95,
       } = options;
+      const targetModel = model || this.textModel;
 
       const completionParams: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming = {
-        model: this.textModel,
+        model: targetModel,
         messages: messages as OpenAI.Chat.Completions.ChatCompletionMessageParam[],
         temperature,
         max_tokens: maxTokens,
         top_p: topP,
         // Disable internal reasoning mode on Nemotron 3.5 so chat replies return fast direct content.
-        ...(this.textModel.includes('nemotron-3.5')
+        ...(targetModel.includes('nemotron-3.5')
           ? { chat_template_kwargs: { enable_thinking: false } }
           : {}),
       } as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming;

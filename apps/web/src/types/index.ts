@@ -21,6 +21,21 @@ export interface BusinessMediaAsset {
   fileName?: string;
 }
 
+export interface SampleChatExample {
+  id: string;
+  label?: string;
+  customerMessage: string;
+  staffReply: string;
+}
+
+export interface WonChatExample {
+  id: string;
+  conversationId: string;
+  trigger: 'MANUAL_WON' | 'ORDER' | 'APPOINTMENT';
+  snippet: string;
+  capturedAt: string;
+}
+
 export interface Business {
   id: string;
   name: string;
@@ -54,6 +69,9 @@ export interface Business {
     leadCapture: boolean;
   };
   mediaCatalog?: BusinessMediaAsset[];
+  salesMode?: 'STANDARD' | 'SALES_CLOSER';
+  sampleChats?: SampleChatExample[];
+  wonChats?: WonChatExample[];
   channels: {
     whatsapp: {
       connected: boolean;

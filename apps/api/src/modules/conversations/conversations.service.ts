@@ -437,4 +437,80 @@ export class ConversationsService {
       },
     });
   }
+
+  /**
+   * Captures a PII-scrubbed snippet of a winning sale conversation into
+   * business.settings.wonChats (capped at latest 20 per tenant) so the AI
+   * learns real persuasion and closing patterns from successful deals.
+   */
+  async markConversationWon(
+    businessId: string,
+    conversationId: string,
+    trigger: 'MANUAL_WON' | 'ORDER' | 'APPOINTMENT' = 'MANUAL_WON',
+  ) {
+    await this.getConversationById(businessId, conversationId);
+
+    const messages = await this.prisma.message.findMany({
+      where: { businessId, conversationId },
+      orderBy: { createdAt: 'desc' },
+      take: 10,
+      select: { senderType: true, content: true, textContent: true },
+    });
+    messages.reverse();
+
+    const scrubPii = (text: string) =>
+      text
+        .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[email]')
+        .replace(/(?:\+?\d[\s-]?){8,14}/g, '[phone]')
+        .trim();
+
+    const snippet = messages
+      .map((m) => {
+        const text = scrubPii(String(m.content || m.textContent || ''));
+        if (!text || /^\[(IMAGE|AUDIO|VIDEO|DOCUMENT)\]$/i.test(text)) return '';
+        const who =
+          m.senderType === 'CONTACT' || m.senderType === 'CUSTOMER'
+            ? 'Customer'
+            : 'Staff';
+        return `${who}: ${text.slice(0, 260)}`;
+      })
+      .filter(Boolean)
+      .slice(-8)
+      .join('\n');
+
+    if (!snippet) {
+      throw new BadRequestException('No text messages available to save as a winning reference chat.');
+    }
+
+    const business = await this.prisma.business.findUnique({
+      where: { id: businessId },
+      select: { settings: true },
+    });
+    const settings = (business?.settings as Record<string, any>) || {};
+    const existingWon = Array.isArray(settings.wonChats) ? settings.wonChats : [];
+
+    const filtered = existingWon.filter(
+      (item: any) => item?.conversationId !== conversationId,
+    );
+    const entry = {
+      id: `won-${Date.now()}`,
+      conversationId,
+      trigger,
+      snippet,
+      capturedAt: new Date().toISOString(),
+    };
+    const nextWonChats = [entry, ...filtered].slice(0, 20);
+
+    await this.prisma.business.update({
+      where: { id: businessId },
+      data: {
+        settings: {
+          ...settings,
+          wonChats: nextWonChats,
+        } as any,
+      },
+    });
+
+    return { success: true, entry, totalWonChats: nextWonChats.length };
+  }
 }

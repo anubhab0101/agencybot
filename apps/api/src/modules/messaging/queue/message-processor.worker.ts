@@ -14,6 +14,7 @@ import {
   RagEngine,
   buildDynamicSystemPrompt,
   analyzeCustomerChatStyle,
+  classifyQueryComplexity,
   ALL_TOOLS,
   ToolExecutor,
   ChatMessage,
@@ -388,6 +389,15 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
     if (effectiveUserPrompt) customerInboundTexts.push(effectiveUserPrompt);
     const customerStyle = analyzeCustomerChatStyle(customerInboundTexts);
 
+    const salesMode: 'STANDARD' | 'SALES_CLOSER' =
+      String(businessSettings.salesMode || '').toUpperCase() === 'SALES_CLOSER'
+        ? 'SALES_CLOSER'
+        : 'STANDARD';
+    const selectedReferenceChats = this.selectRelevantReferenceChats(
+      businessSettings,
+      rawCustomerTypedText || effectiveUserPrompt,
+    );
+
     const systemPrompt = buildDynamicSystemPrompt(
       {
         id: business.id,
@@ -421,6 +431,8 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
         currentDateTime: new Date(),
         isFirstReply: !hasPriorAiReply,
         customerStyleInstruction: customerStyle.summaryInstruction,
+        salesMode,
+        referenceChats: selectedReferenceChats,
       }
     );
 
@@ -470,6 +482,21 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       caption?: string;
     }> = [];
 
+    // Route query complexity locally (zero latency, zero extra API cost):
+    // FAST -> nemotron-3.5-lightning-30b-a3b (greetings, short msgs, direct media requests)
+    // SMART -> nemotron-3-ultra-550b-a55b (complex questions, policies, images, bookings, quotes)
+    const routeDecision = classifyQueryComplexity(rawCustomerTypedText, {
+      hasImage: message.contentType === 'IMAGE',
+      historyLength: recentMessages.length,
+    });
+    const selectedModel =
+      routeDecision.tier === 'SMART'
+        ? this.nemotron.smartModel
+        : this.nemotron.fastModel;
+    this.logger.log(
+      `[Worker] Model route: ${routeDecision.tier} -> ${selectedModel} (${routeDecision.reason})`,
+    );
+
     try {
       if (message.channelType === 'WHATSAPP') {
         void this.whatsAppService.sendPresence(
@@ -479,19 +506,42 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
         );
       }
 
-      let aiResponse = await this.nemotron.generateTextResponse({
-        messages: chatMessages,
-        tools: enabledTools,
-        temperature: 0.4,
-        maxTokens:
-          customerStyle.length === 'ULTRA_SHORT'
-            ? 220
+      const maxReplyTokens =
+        customerStyle.length === 'ULTRA_SHORT' && routeDecision.tier === 'FAST'
+          ? 220
+          : routeDecision.tier === 'SMART'
+            ? 700
             : String(
                   businessSettings.toneOfVoice || businessSettings.tone || profile?.tone || '',
                 ).toUpperCase() === 'HUMAN'
               ? 650
-              : 420,
-      });
+              : 420;
+
+      let aiResponse;
+      try {
+        aiResponse = await this.nemotron.generateTextResponse({
+          model: selectedModel,
+          messages: chatMessages,
+          tools: enabledTools,
+          temperature: 0.4,
+          maxTokens: maxReplyTokens,
+        });
+      } catch (primaryErr: any) {
+        if (selectedModel !== this.nemotron.fastModel) {
+          this.logger.warn(
+            `[Worker] SMART model (${selectedModel}) failed (${primaryErr?.message}); falling back to FAST model (${this.nemotron.fastModel}).`,
+          );
+          aiResponse = await this.nemotron.generateTextResponse({
+            model: this.nemotron.fastModel,
+            messages: chatMessages,
+            tools: enabledTools,
+            temperature: 0.4,
+            maxTokens: maxReplyTokens,
+          });
+        } else {
+          throw primaryErr;
+        }
+      }
 
       // Execute function calls returned by Nemotron; custom tool payloads are not supported.
       const functionToolCalls = (aiResponse.toolCalls || []).filter(
@@ -571,7 +621,12 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
             });
           }
 
+          if (toolCall.function.name === 'order_placement' && executionResult.success) {
+            void this.captureWonChat(businessId, conversationId, 'ORDER');
+          }
+
           if (toolCall.function.name === 'appointment_booking' && executionResult.success) {
+            void this.captureWonChat(businessId, conversationId, 'APPOINTMENT');
             customerAppointmentCardText = this.buildCustomerAppointmentCard({
               businessName: business.name,
               businessPhone: String(profileContact.phone || businessSettings.phone || ''),
@@ -867,6 +922,121 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       conversationId,
       outboundLength: finalReplyText.length,
     };
+  }
+
+  private selectRelevantReferenceChats(
+    businessSettings: Record<string, any>,
+    query: string,
+  ): Array<{ label?: string; customerMessage?: string; staffReply?: string; snippet?: string }> {
+    const manual = Array.isArray(businessSettings.sampleChats)
+      ? businessSettings.sampleChats
+          .filter((c: any) => c && (c.customerMessage || c.staffReply))
+          .map((c: any) => ({
+            label: c.label ? String(c.label) : undefined,
+            customerMessage: String(c.customerMessage || ''),
+            staffReply: String(c.staffReply || ''),
+            haystack: `${c.label || ''} ${c.customerMessage || ''} ${c.staffReply || ''}`.toLowerCase(),
+          }))
+      : [];
+    const won = Array.isArray(businessSettings.wonChats)
+      ? businessSettings.wonChats
+          .filter((c: any) => c && typeof c.snippet === 'string' && c.snippet.trim())
+          .map((c: any) => ({
+            label: c.trigger ? `Won (${String(c.trigger)})` : 'Won Sale',
+            snippet: String(c.snippet),
+            haystack: String(c.snippet).toLowerCase(),
+          }))
+      : [];
+
+    const combined = [...manual, ...won];
+    if (combined.length === 0) return [];
+
+    const tokens = (query || '')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/i)
+      .filter((t) => t.length >= 3);
+
+    return combined
+      .map((item, idx) => {
+        const score = tokens.reduce(
+          (sum, token) => sum + (item.haystack.includes(token) ? 1 : 0),
+          0,
+        );
+        return { item, score, idx };
+      })
+      .sort((a, b) => b.score - a.score || a.idx - b.idx)
+      .slice(0, 3)
+      .map(({ item }) => ({
+        label: item.label,
+        customerMessage: 'customerMessage' in item ? item.customerMessage : undefined,
+        staffReply: 'staffReply' in item ? item.staffReply : undefined,
+        snippet: 'snippet' in item ? item.snippet : undefined,
+      }));
+  }
+
+  private async captureWonChat(
+    businessId: string,
+    conversationId: string,
+    trigger: 'ORDER' | 'APPOINTMENT',
+  ) {
+    try {
+      const messages = await this.prisma.message.findMany({
+        where: { businessId, conversationId },
+        orderBy: { createdAt: 'desc' },
+        take: 10,
+        select: { senderType: true, content: true, textContent: true },
+      });
+      messages.reverse();
+      const scrubPii = (text: string) =>
+        text
+          .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[email]')
+          .replace(/(?:\+?\d[\s-]?){8,14}/g, '[phone]')
+          .trim();
+      const snippet = messages
+        .map((m) => {
+          const text = scrubPii(String(m.content || m.textContent || ''));
+          if (!text || /^\[(IMAGE|AUDIO|VIDEO|DOCUMENT)\]$/i.test(text)) return '';
+          const who =
+            m.senderType === 'CONTACT' || m.senderType === 'CUSTOMER'
+              ? 'Customer'
+              : 'Staff';
+          return `${who}: ${text.slice(0, 260)}`;
+        })
+        .filter(Boolean)
+        .slice(-8)
+        .join('\n');
+      if (!snippet) return;
+
+      const business = await this.prisma.business.findUnique({
+        where: { id: businessId },
+        select: { settings: true },
+      });
+      const settings = (business?.settings as Record<string, any>) || {};
+      const existingWon = Array.isArray(settings.wonChats) ? settings.wonChats : [];
+      const filtered = existingWon.filter(
+        (item: any) => item?.conversationId !== conversationId,
+      );
+      const nextWonChats = [
+        {
+          id: `won-${Date.now()}`,
+          conversationId,
+          trigger,
+          snippet,
+          capturedAt: new Date().toISOString(),
+        },
+        ...filtered,
+      ].slice(0, 20);
+
+      await this.prisma.business.update({
+        where: { id: businessId },
+        data: { settings: { ...settings, wonChats: nextWonChats } as any },
+      });
+      this.logger.log(
+        `[Worker] Auto-captured won sale chat for business ${businessId} (trigger=${trigger}, total=${nextWonChats.length})`,
+      );
+    } catch (err: any) {
+      this.logger.warn(`Failed to auto-capture won chat: ${err?.message}`);
+    }
   }
 
   private humanizeReplyText(raw: string): string {

@@ -84,6 +84,14 @@ export class ConversationsController {
     return this.conversationsService.closeConversation(businessId, id);
   }
 
+  @Post(':id/mark-won')
+  async markWon(
+    @CurrentBusiness() businessId: string,
+    @Param('id') id: string,
+  ) {
+    return this.conversationsService.markConversationWon(businessId, id, 'MANUAL_WON');
+  }
+
   @Patch(':id')
   async update(
     @CurrentBusiness() businessId: string,

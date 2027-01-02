@@ -208,6 +208,8 @@ export const api = {
       data.aiPersona !== undefined ||
       data.tools !== undefined ||
       data.mediaCatalog !== undefined ||
+      data.salesMode !== undefined ||
+      data.sampleChats !== undefined ||
       data.address !== undefined ||
       data.phone !== undefined ||
       data.email !== undefined ||
@@ -224,6 +226,8 @@ export const api = {
           ...(data.aiPersona?.customInstructions !== undefined ? { customInstructions: data.aiPersona.customInstructions } : {}),
           ...(data.tools !== undefined ? { tools: data.tools } : {}),
           ...(data.mediaCatalog !== undefined ? { mediaCatalog: data.mediaCatalog } : {}),
+          ...(data.salesMode !== undefined ? { salesMode: data.salesMode } : {}),
+          ...(data.sampleChats !== undefined ? { sampleChats: data.sampleChats } : {}),
         }
       : undefined;
     return fetchJson<Business>(`/businesses/${encodeURIComponent(id)}`, {
@@ -282,6 +286,11 @@ export const api = {
       method: 'POST',
       businessId,
     }),
+  markConversationWon: (conversationId: string, businessId?: string) =>
+    fetchJson<{ success: boolean; totalWonChats: number }>(
+      `/conversations/${encodeURIComponent(conversationId)}/mark-won`,
+      { method: 'POST', businessId },
+    ),
 
   // Knowledge Base
   getKnowledgeEntries: async (businessId?: string) => {

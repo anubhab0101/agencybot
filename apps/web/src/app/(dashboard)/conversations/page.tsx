@@ -67,6 +67,8 @@ function ConversationsContent() {
   const [conversationActionError, setConversationActionError] = React.useState('');
   const [isConversationActionPending, setIsConversationActionPending] = React.useState(false);
   const [isSendingDocument, setIsSendingDocument] = React.useState(false);
+  const [isMarkingWon, setIsMarkingWon] = React.useState(false);
+  const [wonNotice, setWonNotice] = React.useState('');
   const documentInputRef = React.useRef<HTMLInputElement | null>(null);
   const [isSending, setIsSending] = React.useState(false);
   const [mobileShowChat, setMobileShowChat] = React.useState(Boolean(requestedId));
@@ -227,6 +229,22 @@ function ConversationsContent() {
     }
   };
 
+  const handleMarkWon = async () => {
+    if (!activeConversation || isMarkingWon) return;
+    setIsMarkingWon(true);
+    setWonNotice('');
+    setConversationActionError('');
+    try {
+      const res = await api.markConversationWon(activeConversation.id, activeConversation.businessId);
+      setWonNotice(`Saved as winning reference chat (${res.totalWonChats} saved).`);
+      window.setTimeout(() => setWonNotice(''), 3500);
+    } catch (error) {
+      setConversationActionError(error instanceof Error ? error.message : 'Could not mark conversation as won.');
+    } finally {
+      setIsMarkingWon(false);
+    }
+  };
+
   const renderCustomerContextPanel = () => {
     if (!activeConversation) return null;
     return (
@@ -267,6 +285,7 @@ function ConversationsContent() {
     <ErrorBoundary fallbackTitle="Chat Console Error" fallbackMessage="Could not load the live chat interface. Please click retry.">
       <div className="h-[calc(100vh-7rem)] w-full min-w-0 flex flex-col rounded-2xl border border-slate-800 bg-slate-950/80 overflow-hidden shadow-2xl backdrop-blur-md">
         {conversationActionError && <Alert variant="destructive" title="Conversation update failed">{conversationActionError}</Alert>}
+        {wonNotice && <Alert variant="success" title="Winning chat captured">{wonNotice}</Alert>}
         {sendError && <Alert variant="destructive" title="Message not sent">{sendError}</Alert>}
         {/* 3-Pane WhatsApp/Instagram Style Interface */}
         <div className="flex-1 min-w-0 min-h-0 flex overflow-hidden relative">
@@ -508,6 +527,17 @@ function ConversationsContent() {
                     title="Toggle customer details & notes"
                   >
                     <Info className="w-4 h-4 text-slate-300" />
+                  </Button>
+
+                  <Button
+                    onClick={() => void handleMarkWon()}
+                    disabled={isMarkingWon}
+                    variant="outline"
+                    size="sm"
+                    className="text-xs font-semibold border-emerald-500/40 text-emerald-300 hover:bg-emerald-950/40"
+                    title="Save this successful chat as an AI sales reference example"
+                  >
+                    {isMarkingWon ? 'Saving…' : '🏆 Won'}
                   </Button>
 
                   {activeConversation.status === 'HUMAN_TAKEOVER' ? (
