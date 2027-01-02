@@ -714,6 +714,90 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
 
       finalReplyText = this.humanizeReplyText(aiResponse.content || '');
 
+      // Anti-hallucination guard: if the AI claimed a NEW appointment was confirmed
+      // without actually invoking `appointment_booking` in this turn, force one tool-retry.
+      const claimsAppointmentConfirmed =
+        /\b(appointment\s+(is\s+)?confirmed|booking\s+(is\s+)?confirmed|appointment\s+booked|booking\s+id\s*[:#])/i.test(
+          finalReplyText,
+        );
+      const isAskingForConfirmationCopy =
+        /\b(phir\s*se|again|resend|dobara|repeat|delete)\b/i.test(rawCustomerTypedText || '');
+      if (
+        claimsAppointmentConfirmed &&
+        !customerAppointmentCardText &&
+        !isAskingForConfirmationCopy &&
+        enabledToolNames.has('appointment_booking')
+      ) {
+        this.logger.warn(
+          `[Worker] AI claimed appointment confirmation WITHOUT calling appointment_booking on conversation ${conversationId}; forcing tool call retry.`,
+        );
+        try {
+          const retryMessages: ChatMessage[] = [
+            ...chatMessages,
+            {
+              role: 'user',
+              content:
+                'IMPORTANT: Do NOT write "Appointment Confirmed" or copy any previous Booking ID. Call the `appointment_booking` tool RIGHT NOW using the customer name, phone, service, and the newly requested date/time from this conversation.',
+            },
+          ];
+          const retryResp = await this.nemotron.generateTextResponse({
+            model: this.nemotron.smartModel,
+            messages: retryMessages,
+            tools: enabledTools.filter((t) => t.function.name === 'appointment_booking'),
+            toolChoice: { type: 'function', function: { name: 'appointment_booking' } },
+            temperature: 0.1,
+            maxTokens: 400,
+          });
+          const retryCalls = (retryResp.toolCalls || []).filter(
+            (tc): tc is Extract<typeof tc, { type: 'function' }> => tc.type === 'function',
+          );
+          for (const toolCall of retryCalls) {
+            if (toolCall.function.name !== 'appointment_booking') continue;
+            const parsedArgs = JSON.parse(toolCall.function.arguments || '{}');
+            const executionResult = await this.toolExecutor.execute(
+              'appointment_booking',
+              parsedArgs,
+              {
+                businessId,
+                conversationId,
+                contactId: conversation.contactId,
+                db: this.prisma,
+              },
+            );
+            if (executionResult.success) {
+              void this.captureWonChat(businessId, conversationId, 'APPOINTMENT');
+              customerAppointmentCardText = this.buildCustomerAppointmentCard({
+                businessName: business.name,
+                businessPhone: String(profileContact.phone || businessSettings.phone || ''),
+                timezone: business.timezone || 'Asia/Kolkata',
+                args: parsedArgs,
+                customerFallbackName: conversation.contact?.name || message.senderName || 'Valued Customer',
+                resultData: executionResult.data,
+              });
+              pendingOwnerAppointmentAlert = {
+                businessId,
+                businessName: business.name,
+                savedPhone: String(profileContact.phone || businessSettings.phone || ''),
+                timezone: business.timezone || 'Asia/Kolkata',
+                args: parsedArgs,
+                customerFallbackPhone: conversation.contact?.phone || message.senderExternalId,
+                customerFallbackName: conversation.contact?.name || message.senderName || 'Customer',
+                resultData: executionResult.data,
+              };
+              finalReplyText = 'Done! Aapka naya appointment confirm ho gaya hai.';
+            } else {
+              finalReplyText = executionResult.message;
+            }
+          }
+        } catch (retryErr: any) {
+          this.logger.warn(
+            `[Worker] Forced appointment_booking retry failed: ${retryErr?.message}`,
+          );
+          finalReplyText =
+            'Please ek baar apna naam, service, date, time aur phone number confirm kar dein taaki main naya slot properly book kar sakun.';
+        }
+      }
+
       if (!finalReplyText) {
         const retryResponse = await this.nemotron.generateTextResponse({
           messages: [
