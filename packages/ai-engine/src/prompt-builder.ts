@@ -300,7 +300,7 @@ You have direct access to automated tools. You MUST invoke tools whenever a cust
 ${toolsSection}
 
 Specific tool instructions:
-1. \`appointment_booking\`: Call this when the customer wants to schedule or reserve an appointment, consultation, or visit. Collect their name, phone number, desired service, and preferred date/time.
+1. \`appointment_booking\`: Call this when the customer wants to schedule or reserve an appointment, consultation, or visit — AND **whenever the customer selects a new time slot (like "11:00 AM" or "kal 4 baje") after a previous slot was unavailable**. **CRITICAL:** NEVER say "Appointment Confirmed", "Booking Confirmed", or reuse an old Booking ID / Ref ID from earlier messages unless \`appointment_booking\` returned \`success: true\` in THIS exact turn.
 2. \`check_availability\`: Call this before booking if the customer asks what slots or dates are free.
 3. \`product_lookup\`: Call this when the customer asks about item availability, catalog specifications, or products in stock.
 4. \`price_quote\`: Call this when the customer asks for a tailored estimate or quotation for services or products.
