@@ -472,6 +472,25 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
     // STEP 3: Call Nemotron with tools & handle tool calling loop
     // =========================================================================
     let finalReplyText = '';
+    let pendingOwnerHandoffAlert: {
+      businessId: string;
+      businessName: string;
+      savedPhone: string;
+      customerName: string;
+      customerPhone: string;
+      reason: string;
+      latestMessage: string;
+    } | null = null;
+    let pendingOwnerAppointmentAlert: {
+      businessId: string;
+      businessName: string;
+      savedPhone: string;
+      timezone: string;
+      args: Record<string, any>;
+      customerFallbackPhone: string;
+      customerFallbackName: string;
+      resultData?: unknown;
+    } | null = null;
     let customerAppointmentCardText: string | null = null;
     const pendingMediaAssets: Array<{
       type: 'PDF' | 'IMAGE';
@@ -610,7 +629,7 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
 
           if (executionResult.handoffTriggered) {
             handoffTriggered = true;
-            void this.notifyBusinessOfHumanHandoff({
+            pendingOwnerHandoffAlert = {
               businessId,
               businessName: business.name,
               savedPhone: String(profileContact.phone || businessSettings.phone || ''),
@@ -618,7 +637,7 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
               customerPhone: conversation.contact?.phone || message.senderExternalId,
               reason: String(parsedArgs.reason || 'Customer requested human assistance'),
               latestMessage: effectiveUserPrompt,
-            });
+            };
           }
 
           if (toolCall.function.name === 'order_placement' && executionResult.success) {
@@ -635,7 +654,7 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
               customerFallbackName: conversation.contact?.name || message.senderName || 'Valued Customer',
               resultData: executionResult.data,
             });
-            void this.notifyBusinessOfAppointment({
+            pendingOwnerAppointmentAlert = {
               businessId,
               businessName: business.name,
               savedPhone: String(profileContact.phone || businessSettings.phone || ''),
@@ -644,7 +663,7 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
               customerFallbackPhone: conversation.contact?.phone || message.senderExternalId,
               customerFallbackName: conversation.contact?.name || message.senderName || 'Customer',
               resultData: executionResult.data,
-            });
+            };
           }
 
           if (toolCall.function.name === 'send_media_asset' && executionResult.success) {
@@ -900,6 +919,17 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       );
     }
 
+    // Sequentially notify business owner AFTER customer messages finish so Baileys
+    // Signal-key transactions never collide on concurrent sends.
+    if (pendingOwnerHandoffAlert) {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      await this.notifyBusinessOfHumanHandoff(pendingOwnerHandoffAlert);
+    }
+    if (pendingOwnerAppointmentAlert) {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      await this.notifyBusinessOfAppointment(pendingOwnerAppointmentAlert);
+    }
+
     // Dispatch up to 2 pre-approved PDFs / Images requested via send_media_asset tool.
     if (pendingMediaAssets.length > 0 && message.channelType === 'WHATSAPP') {
       const toSend = pendingMediaAssets.slice(0, 2);
@@ -1051,10 +1081,13 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
   }
 
   private resolveBusinessWhatsAppDigits(businessId: string, savedPhone: string): string | null {
-    const rawDigits = savedPhone.replace(/\D/g, '');
-    if (!rawDigits) return null;
+    const rawDigits = (savedPhone || '').replace(/\D/g, '');
+    const pairedDigits = this.whatsAppService.getPairedPhoneDigits(businessId);
+    if (!rawDigits) {
+      // Fallback to paired WhatsApp number if profile phone wasn't entered yet
+      return pairedDigits || null;
+    }
     if (rawDigits.length === 10) {
-      const pairedDigits = this.whatsAppService.getPairedPhoneDigits(businessId);
       const prefix =
         pairedDigits && pairedDigits.length > 10
           ? pairedDigits.slice(0, pairedDigits.length - 10)
@@ -1104,6 +1137,47 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
     return id ? `#${id.slice(0, 8)}` : '#CONFIRMED';
   }
 
+  /**
+   * Encodes year, month, day, hour, and minute (in business timezone) into a
+   * compact, opaque alphanumeric Booking ID so the date/time is not visibly
+   * exposed while keeping every ID unique and traceable.
+   */
+  private formatOpaqueBookingId(rawDate: unknown, rawId: unknown, timezone: string): string {
+    const parsed = rawDate ? new Date(String(rawDate)) : new Date();
+    const valid = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+    const tz = timezone && timezone.toUpperCase() !== 'UTC' ? timezone : 'Asia/Kolkata';
+
+    let yymmddhhmm = 2601010000;
+    try {
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: tz,
+        year: '2-digit',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).formatToParts(valid);
+      const get = (type: string) => parts.find((p) => p.type === type)?.value || '00';
+      yymmddhhmm = Number(`${get('year')}${get('month')}${get('day')}${get('hour')}${get('minute')}`);
+    } catch {
+      const iso = valid.toISOString();
+      yymmddhhmm = Number(
+        `${iso.slice(2, 4)}${iso.slice(5, 7)}${iso.slice(8, 10)}${iso.slice(11, 13)}${iso.slice(14, 16)}`,
+      );
+    }
+
+    // Obfuscate with BigInt affine transform so the result looks like a clean random code.
+    const mixed = ((BigInt(yymmddhhmm) * 7919n + 104729n) ^ 0x5a3c9e1fn) & 0xfffffffffn;
+    const encodedTime = mixed.toString(36).toUpperCase().padStart(7, '0').slice(-7);
+    const tail = String(rawId || '')
+      .replace(/[^a-zA-Z0-9]/g, '')
+      .toUpperCase()
+      .slice(-2)
+      .padStart(2, 'X');
+    return `BK-${encodedTime}${tail}`;
+  }
+
   private buildCustomerAppointmentCard(params: {
     businessName: string;
     businessPhone: string;
@@ -1120,24 +1194,33 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       params.timezone,
     );
     const shortRef = this.formatShortBookingRef(data.appointmentId || data.id);
-    const contactLine = params.businessPhone ? `📍 *Contact:* ${params.businessPhone}` : '';
+    const bookingId = this.formatOpaqueBookingId(
+      data.startTime || params.args.startTime,
+      data.appointmentId || data.id,
+      params.timezone,
+    );
+    const contactLine = params.businessPhone ? `▸ *Support:* ${params.businessPhone}` : '';
 
     return [
-      '━━━━━━━━━━━━━━━',
-      '✅ *APPOINTMENT CONFIRMED*',
-      '━━━━━━━━━━━━━━━',
+      '╭────────────────────╮',
+      '│  ✅ *BOOKING FIXED*  │',
+      '╰────────────────────╯',
+      `_${params.businessName}_`,
       '',
-      `Hi *${customerName}*! 🙌`,
-      `Your appointment with *${params.businessName}* is booked.`,
+      `Hello *${customerName}*,`,
+      'Your appointment has been officially scheduled. Please keep this confirmation for reference.',
       '',
-      `🔖 *Booking ID:* \`${shortRef}\``,
-      `🛠️ *Service:* ${service}`,
-      `📅 *Date:* ${dateLabel}`,
-      `⏰ *Time:* ${timeLabel}`,
+      `▸ *Ref ID:* \`${shortRef}\``,
+      `▸ *Booking ID:* \`${bookingId}\``,
+      `▸ *Service:* ${service}`,
+      `▸ *Date:* ${dateLabel}`,
+      `▸ *Time:* ${timeLabel}`,
+      `▸ *Status:* Confirmed`,
       contactLine,
       '',
-      '_Need to reschedule or cancel? Just reply here!_',
-      `✨ _Thank you for choosing ${params.businessName}_`,
+      '───────────────',
+      '_Reply here anytime to reschedule or cancel._',
+      `_${params.businessName} • Automated Booking Desk_`,
     ]
       .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
       .join('\n')
@@ -1166,19 +1249,19 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
       }
 
       const alertText = [
-        '━━━━━━━━━━━━━━━',
-        '🚨 *HUMAN SUPPORT NEEDED*',
-        '━━━━━━━━━━━━━━━',
+        '╭────────────────────╮',
+        '│  🚨 *HUMAN NEEDED*  │',
+        '╰────────────────────╯',
         '',
-        `🏢 *Business:* ${params.businessName}`,
-        `👤 *Customer:* ${params.customerName}`,
-        `📞 *Phone:* ${params.customerPhone}`,
-        `💬 *Reason:* ${params.reason}`,
-        `📩 *Last Msg:* "${params.latestMessage.slice(0, 260)}"`,
+        `▸ *Business:* ${params.businessName}`,
+        `▸ *Customer:* ${params.customerName}`,
+        `▸ *Phone:* ${params.customerPhone}`,
+        `▸ *Reason:* ${params.reason}`,
+        `▸ *Last Msg:* "${params.latestMessage.slice(0, 260)}"`,
         '',
-        '━━━━━━━━━━━━━━━',
-        '⏸️ _AI paused for this chat. Please reply directly._',
-        '⚡ _Powered by BisbBot • ASAYLES_',
+        '───────────────',
+        '_AI paused for this chat. Please reply directly._',
+        '_BisbBot • ASAYLES_',
       ].join('\n');
 
       const sent = await this.whatsAppService.sendWithMasterFallback(
@@ -1232,37 +1315,46 @@ export class MessageProcessorWorker extends WorkerHost implements OnModuleInit {
         params.timezone,
       );
       const shortRef = this.formatShortBookingRef(data.appointmentId || data.id);
-      const notesLine = params.args.notes ? `📝 *Notes:* ${params.args.notes}` : '';
+      const bookingId = this.formatOpaqueBookingId(
+        data.startTime || params.args.startTime,
+        data.appointmentId || data.id,
+        params.timezone,
+      );
+      const notesLine = params.args.notes ? `▸ *Notes:* ${params.args.notes}` : '';
 
       const alertText = [
-        '━━━━━━━━━━━━━━━',
-        '✨ *NEW BOOKING CONFIRMED*',
-        '━━━━━━━━━━━━━━━',
+        '╭────────────────────╮',
+        '│   🔔 *NEW BOOKING*   │',
+        '╰────────────────────╯',
+        `_${params.businessName}_`,
         '',
-        `🏢 *Business:* ${params.businessName}`,
-        `🔖 *Booking ID:* \`${shortRef}\``,
-        '━━━━━━━━━━━━━━━',
-        '',
-        `👤 *Client:* ${customerName}`,
-        `📞 *Phone:* ${customerPhone}`,
-        `🛠️ *Service:* ${service}`,
-        `📅 *Date:* ${dateLabel}`,
-        `⏰ *Time:* ${timeLabel}`,
+        `▸ *Ref ID:* \`${shortRef}\``,
+        `▸ *Booking ID:* \`${bookingId}\``,
+        `▸ *Client:* ${customerName}`,
+        `▸ *Phone:* ${customerPhone}`,
+        `▸ *Service:* ${service}`,
+        `▸ *Date:* ${dateLabel}`,
+        `▸ *Time:* ${timeLabel}`,
+        `▸ *Status:* Confirmed`,
         notesLine,
         '',
-        '━━━━━━━━━━━━━━━',
-        '⚡ _Powered by BisbBot • ASAYLES_',
+        '───────────────',
+        '_Action: Review & follow up with the client before the slot._',
+        '_BisbBot • Automated Booking Desk_',
       ]
         .filter((line) => line !== '')
         .join('\n');
 
+      this.logger.log(
+        `Sending appointment booking card for ${params.businessName} to owner WhatsApp ${targetDigits}...`,
+      );
       const sent = await this.whatsAppService.sendWithMasterFallback(
         params.businessId,
         targetDigits,
         alertText,
       );
       this.logger.log(
-        `Sent appointment booking card via ${sent.usedSender} to ${targetDigits} (${params.businessName})`,
+        `Sent appointment booking card via ${sent.usedSender} to ${targetDigits} (${params.businessName}, messageId=${sent.messageId || 'n/a'})`,
       );
     } catch (err: any) {
       this.logger.error(

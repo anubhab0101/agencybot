@@ -87,7 +87,7 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       texts: string[];
     }
   >();
-  private static readonly DEBOUNCE_QUIET_MS = 3500;
+  private static readonly DEBOUNCE_QUIET_MS = 2500;
   private static readonly TYPING_RECHECK_MS = 2500;
   private static readonly TYPING_ACTIVE_WINDOW_MS = 8000;
   private static readonly MAX_BATCH_WAIT_MS = 28000;
@@ -1365,27 +1365,57 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     timestamp: Date;
   }> {
     const masterBusinessId = await this.getMasterBusinessId();
-    if (masterBusinessId && this.isConnected(masterBusinessId)) {
-      const result = await this.sendText(masterBusinessId, targetNumber, text);
-      return {
-        ...result,
-        usedSender: 'ASAYLESTECH',
-        senderBusinessId: masterBusinessId,
-      };
+    const senderBusinessId =
+      masterBusinessId && this.isConnected(masterBusinessId)
+        ? masterBusinessId
+        : this.isConnected(clientBusinessId)
+          ? clientBusinessId
+          : null;
+
+    if (!senderBusinessId) {
+      throw new ServiceUnavailableException(
+        'Neither ASAYLESTECH master WhatsApp nor the client business WhatsApp is connected.',
+      );
     }
 
-    if (this.isConnected(clientBusinessId)) {
-      const result = await this.sendText(clientBusinessId, targetNumber, text);
-      return {
-        ...result,
-        usedSender: 'BUSINESS_FALLBACK',
-        senderBusinessId: clientBusinessId,
-      };
+    const usedSender: 'ASAYLESTECH' | 'BUSINESS_FALLBACK' =
+      masterBusinessId && senderBusinessId === masterBusinessId
+        ? 'ASAYLESTECH'
+        : 'BUSINESS_FALLBACK';
+
+    const cleanTargetDigits = targetNumber.replace(/\D/g, '');
+    const senderDigits = this.getPairedPhoneDigits(senderBusinessId);
+    const isSelfSend = Boolean(senderDigits && cleanTargetDigits === senderDigits);
+
+    if (isSelfSend) {
+      const session = this.sessions.get(this.getSessionKey(senderBusinessId));
+      const rawLid = (session?.socket?.authState?.creds?.me as any)?.lid as string | undefined;
+      const normalizedPnJid = `${senderDigits}@s.whatsapp.net`;
+      const selfTargets = Array.from(
+        new Set([normalizedPnJid, rawLid ? rawLid.replace(/:\d+(?=@)/, '') : ''].filter(Boolean)),
+      );
+      this.logger.log(
+        `Self-send owner alert detected (${senderDigits}); sending to JID: ${selfTargets[0]}`,
+      );
+      let lastErr: unknown;
+      for (const jid of selfTargets) {
+        try {
+          const result = await this.sendText(senderBusinessId, jid, text);
+          return { ...result, usedSender, senderBusinessId };
+        } catch (err) {
+          lastErr = err;
+          this.logger.warn(`Self-send to ${jid} failed: ${(err as Error)?.message}`);
+        }
+      }
+      throw lastErr;
     }
 
-    throw new ServiceUnavailableException(
-      'Neither ASAYLESTECH master WhatsApp nor the client business WhatsApp is connected.',
-    );
+    const result = await this.sendText(senderBusinessId, targetNumber, text);
+    return {
+      ...result,
+      usedSender,
+      senderBusinessId,
+    };
   }
 
   async sendPresence(
